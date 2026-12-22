@@ -185,7 +185,13 @@ const listening = (port) =>
 
 /** Starts an app once and resolves when it answers. A failed start is retried by the next request. */
 function start(app) {
-  app.up ??= (async () => {
+  if (app.up) return app.up;
+  // Without this, Cloud Run pauses an app that is still starting as soon as no
+  // visitor is waiting, and its half-open database connection gets dropped.
+  const starting = `${app.name} starting`;
+  busy.add(starting);
+  void stayAwake();
+  app.up = (async () => {
     const t = Date.now();
     await app.before?.(app);
     const child = spawn(process.execPath, ["--require", `${ROOT}/request-context.cjs`, app.script], { cwd: app.cwd, env: app.env, stdio: "inherit" });
@@ -217,7 +223,7 @@ function start(app) {
     app.up = null;
     log(`${app.name} could not start: ${e.message}`);
     throw e;
-  });
+  }).finally(() => busy.delete(starting));
   return app.up;
 }
 
@@ -231,9 +237,12 @@ async function stayAwake() {
   if (holding) return;
   holding = true;
   while (busy.size) {
+    const asked = Date.now();
     await fetch(`${SITE_URL}/_site/hold`, { headers: { "x-site-token": TOKEN }, signal: AbortSignal.timeout(70_000) })
       .then((r) => r.arrayBuffer())
-      .catch(() => new Promise((r) => setTimeout(r, 1000)));
+      .catch(() => {});
+    // An instant answer came from the version being replaced during a deploy, or an error: don't hammer it.
+    if (busy.size && Date.now() - asked < 1000) await new Promise((r) => setTimeout(r, 1000));
   }
   holding = false;
 }
@@ -296,7 +305,12 @@ function page(res, status, title, body, headers = {}) {
 <h1>${esc(title)}</h1>${body}</html>`);
 }
 
-function statusPage(res) {
+async function statusPage(res) {
+  // Starts whatever isn't running, so the page shows how things are now and not an old failure.
+  if (ready()) {
+    const starts = Object.values(apps).filter((a) => !a.running && !a.missing.length).map((a) => start(a));
+    await Promise.race([Promise.allSettled(starts), new Promise((r) => setTimeout(r, 45_000))]);
+  }
   const rows = Object.values(apps).map((a) => {
     const state = !ready()
       ? "Waiting for SITE_SECRET"
@@ -306,12 +320,13 @@ function statusPage(res) {
           ? "Could not start. Open the service's Logs in Google Cloud for the reason."
           : a.running
             ? "Running"
-            : "Ready; starts on the first visit";
+            : "Still starting; refresh in a minute";
     return `<tr><td>${a.label}</td><td>${state}</td></tr>`;
   });
-  const good = ready() && Object.values(apps).every((a) => !a.missing.length && !a.problem);
+  const complete = ready() && Object.values(apps).every((a) => !a.missing.length);
+  const title = !complete ? "Some settings are missing" : Object.values(apps).some((a) => a.problem) ? "An app could not start" : "All settings are in place";
   const secret = ready() ? "" : `<p><code>SITE_SECRET</code> ${SITE_SECRET ? "is too short: it needs at least 32 characters" : "is missing"}.</p>`;
-  page(res, 200, good ? "All settings are in place" : "Some settings are missing", `${secret}<table>${rows.join("")}</table><p>Address: ${esc(SITE_URL)}</p>`);
+  page(res, 200, title, `${secret}<table>${rows.join("")}</table><p>Address: ${esc(SITE_URL)}</p>`);
 }
 
 // ----------------------------------------------------------------- requests

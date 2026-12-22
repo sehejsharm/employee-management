@@ -20,6 +20,8 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  // A small self-contained server, for the one-container website (cloud/Dockerfile).
+  ...(process.env.BUILD_STANDALONE ? { output: "standalone" as const } : {}),
   poweredByHeader: false,
   reactStrictMode: true,
   devIndicators: false,

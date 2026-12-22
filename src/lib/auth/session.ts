@@ -59,6 +59,8 @@ export async function endSession() {
   }
   // Browsers ignore a `__Host-` Set-Cookie without Secure — even one that deletes it — so repeat the attributes.
   jar.delete({ name: SESSION_COOKIE, path: "/", secure: process.env.NODE_ENV === "production", httpOnly: true, sameSite: "lax" });
+  // The HR console and Sales CRM share this address and opened on this sign-in, so they close with it.
+  for (const name of ["fr_onboarding_admin", "fr_crm"]) jar.delete({ name, path: "/" });
 }
 
 export async function currentSessionTokenHash() {

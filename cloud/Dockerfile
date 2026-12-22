@@ -36,6 +36,11 @@ RUN VITE_BASE_PATH=/crm/ npm run build && npm ci --omit=dev --ignore-scripts --n
  && rm -rf node_modules/@electric-sql
 
 FROM node:22-bookworm-slim
+# Prisma's migration tool needs OpenSSL, which the slim image leaves out. The
+# full image is the same Debian release, so its copy fits.
+COPY --from=source /usr/bin/openssl /usr/bin/
+COPY --from=source /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/
+RUN ldconfig && openssl version
 ENV NODE_ENV=production SITE_ROOT=/site
 WORKDIR /site
 COPY --from=workspace --chown=node /src/.next/standalone ./workspace

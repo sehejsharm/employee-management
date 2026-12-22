@@ -34,7 +34,7 @@
     "geist": "^1.7.2",
     "lucide-react": "^1.54.0",
     "motion": "^14.0.0",
-    "next": "16.4.0",
+    "next": "16.5.3",
     "pdf-lib": "^1.17.1",
     "pg": "^8.23.1",
     "prisma": "^7.10.0",
@@ -55,7 +55,7 @@
     "@types/react-dom": "^19",
     "@types/web-push": "^3.6.4",
     "eslint": "^9",
-    "eslint-config-next": "16.4.0",
+    "eslint-config-next": "16.5.3",
     "playwright": "^1.64.0",
     "tailwindcss": "^4",
     "tsx": "^4.23.15",
@@ -64,5 +64,9 @@
   },
   "engines": {
     "node": "22.x"
+  },
+  "overrides": {
+    "effect": "3.22.6",
+    "mysql2": "3.27.0"
   }
 }

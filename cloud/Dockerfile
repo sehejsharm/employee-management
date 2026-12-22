@@ -15,7 +15,7 @@ RUN BUILD_STANDALONE=1 npm run build \
  && cp -r public .next/standalone/ && cp -r .next/static .next/standalone/.next/
 # Prisma's command-line tool, for applying database migrations at start-up.
 RUN mkdir -p /migrate && cp -r prisma prisma.config.ts /migrate/ && cd /migrate \
- && npm init -y >/dev/null \
+ && node -p "JSON.stringify({ private: true, overrides: require('/src/package.json').overrides })" > package.json \
  && npm install --no-audit --no-fund --omit=dev "prisma@$(node -p "require('/src/node_modules/prisma/package.json').version")" dotenv
 
 FROM source AS hr

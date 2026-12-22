@@ -121,6 +121,8 @@ const apps = {
 };
 for (const [name, app] of Object.entries(apps)) {
   const own = ownSettings(app.prefix);
+  // Vercel's database add-ons use these names; the Workspace accepts either.
+  if (app.needs.includes("DATABASE_URL")) own.DATABASE_URL ??= own.POSTGRES_URL ?? own.POSTGRES_PRISMA_URL ?? "";
   app.name = name;
   app.missing = app.needs.filter((k) => !own[k]).map((k) => app.prefix + k);
   app.env = {

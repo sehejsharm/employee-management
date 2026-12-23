@@ -47,7 +47,7 @@ Open `/_site/status` to see which settings are missing. It shows names, never va
 ## Day to day
 
 - **Workspace changes** go live by themselves when they reach the live branch.
-- **HR or CRM changes:** Google Cloud → Cloud Build → Triggers → **Run**. It rebuilds with the latest code of all three.
+- **HR or CRM changes** deploy the same way once `cloud/auto-deploy.mjs` has been run in Cloud Shell; it adds a trigger for each. To rebuild by hand: Google Cloud → Cloud Build → Triggers → **Run**.
 - **Undo a bad update:** Cloud Run → the service → Revisions → pick the previous one → Manage traffic → 100%.
 - **Daily jobs:** one Cloud Scheduler job calls `/_site/jobs` with the schedule `50 2,4,14,19,20 * * *` (UTC). The list is in `server.mjs`.
 - The first visit after a quiet spell takes a few seconds while the machine wakes.

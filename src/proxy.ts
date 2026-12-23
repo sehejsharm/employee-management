@@ -100,7 +100,27 @@ function next(request: NextRequest) {
   return response;
 }
 
+/**
+ * On the old address, sends page visits to the same page on the new site. What
+ * isn't a visit carries on as before: one-click unsubscribes are POSTs that mail
+ * services don't resend, and an open HR, CRM or Mail Merge tab can't follow its
+ * background requests to another address.
+ */
+function toNewSite(request: NextRequest): NextResponse | null {
+  const site = appConfig.movedTo();
+  if (!site || !["GET", "HEAD"].includes(request.method)) return null;
+  const { pathname, search } = request.nextUrl;
+  const mode = request.headers.get("sec-fetch-mode");
+  const background = mode !== null && mode !== "navigate";
+  if (background && /^\/(hr|hr-static|crm|mail|api)(\/|$)/.test(pathname)) return null;
+  // Temporary, so browsers don't remember it if the address changes again.
+  return NextResponse.redirect(`${site}${pathname}${search}`, { status: 307, headers: { "Cache-Control": "no-store" } });
+}
+
 export function proxy(request: NextRequest) {
+  const moved = toNewSite(request);
+  if (moved) return moved;
+
   const hubResponse = routeToHub(request);
   if (hubResponse) return hubResponse;
 

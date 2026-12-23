@@ -30,6 +30,11 @@ export const config = {
    */
   hubSecret: () => process.env.FOCUS_REALM_HUB_SECRET || "",
   hrConsoleOrigin: () => process.env.HR_CONSOLE_ORIGIN?.trim().replace(/\/$/, "") || "",
+  /**
+   * The Workspace moved to Google Cloud, and its old home on Vercel no longer
+   * saves anything. Set only there, so the new site never redirects to itself.
+   */
+  movedTo: () => (process.env.VERCEL_ENV === "production" ? "https://focus-realm-962169664208.asia-southeast1.run.app" : ""),
   crmOrigin: () => process.env.CRM_ORIGIN?.trim().replace(/\/$/, "") || "",
   mailMergeOrigin: () => process.env.MAILMERGE_ORIGIN?.trim().replace(/\/$/, "") || "",
   /**

@@ -1,16 +1,16 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getCurrentUser } from "@/lib/auth/current-user";
 import { config as appConfig } from "@/lib/env";
+import { crmAccess } from "@/lib/hub/crm-access";
 import { forbiddenPage } from "@/lib/hub/forbidden-page";
 import { signLaunchTicket } from "@/lib/hub/ticket";
-import { isFounder, isSalesDepartment } from "@/lib/permissions";
 
 export const dynamic = "force-dynamic";
 
 /**
- * The single Focus Realm website: hands off a signed-in founder or Sales
- * teammate to the Sales CRM with a short-lived launch ticket in place of its
- * own login. The app switcher is the only link here — this route re-checks
+ * The single Focus Realm website: hands off a signed-in founder, Sales
+ * teammate or anyone a founder has added in the CRM's People & Access to the
+ * Sales CRM with a short-lived launch ticket in place of its own login. The app switcher is the only link here — this route re-checks
  * access itself, since hiding a link is never the protection.
  */
 export async function GET(request: NextRequest) {
@@ -29,9 +29,14 @@ export async function GET(request: NextRequest) {
   if (!user) return to(`/login?next=${encodeURIComponent("/launch/crm")}`);
   if (user.mustChangePassword) return to("/welcome");
 
-  if (!isFounder(user) && !isSalesDepartment(user)) {
-    return new NextResponse(forbiddenPage("The Sales CRM is for the sales department."), {
-      status: 403,
+  const access = await crmAccess(user);
+  if (!access) {
+    const message =
+      access === null
+        ? "The Sales CRM didn't answer. Try again in a minute."
+        : "The Sales CRM is for the sales team and people a founder has added. Ask a founder to add you in the CRM's People & Access.";
+    return new NextResponse(forbiddenPage(message), {
+      status: access === null ? 503 : 403,
       headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
     });
   }

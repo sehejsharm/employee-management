@@ -35,6 +35,8 @@ export interface ShellFlags {
   /** The single Focus Realm website's app switcher: whether this person may open the HR console / Sales CRM / Mail Merge, and whether each is configured at all. */
   canUseHr: boolean;
   canUseCrm: boolean;
+  /** Not a founder or in Sales, but a founder may have given them a CRM login: the browser asks after the page loads. */
+  askCrm: boolean;
   canUseMail: boolean;
 }
 

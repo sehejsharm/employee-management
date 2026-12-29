@@ -12,11 +12,12 @@ import { createHmac } from "node:crypto";
  * raw JSON bytes. This exact format is verified on the HR console side by
  * lib/onboarding/hub.server.ts (sehejsharm/focusrealmhr); keep the two in sync.
  *
- * Payload: { v: 1, app: "hr" | "crm" | "mail", sub: <employeeCode>,
+ * Payload: { v: 1, app: <LaunchApp>, sub: <employeeCode>,
  * name: <full name>, role: <Role>, email?: <work email — "mail" only>,
  * iat: <now, seconds>, exp: <now + TICKET_LIFETIME_SECONDS> }.
  */
-export type LaunchApp = "hr" | "crm" | "mail";
+/** "crm-access" opens nothing: it only asks the CRM whether someone has a login there (./crm-access.ts). */
+export type LaunchApp = "hr" | "crm" | "mail" | "crm-access";
 
 export const TICKET_LIFETIME_SECONDS = 60;
 

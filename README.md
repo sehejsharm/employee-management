@@ -217,7 +217,7 @@ Demo accounts after seeding — password `FocusRealm@2026` for all:
    - Optional, the single Focus Realm website: `FOCUS_REALM_HUB_SECRET`
      (`openssl rand -hex 32`, the same value in each app) plus the address of
      each app served here — `HR_CONSOLE_ORIGIN` (`/hr`, founders),
-     `CRM_ORIGIN` (`/crm`, founders and Sales) and `MAILMERGE_ORIGIN` (`/mail`,
+     `CRM_ORIGIN` (`/crm`, founders, Sales and anyone added in the CRM's People & Access) and `MAILMERGE_ORIGIN` (`/mail`,
      Mail Merge, every active teammate). People open them from the app switcher
      with no second login. Leave an origin empty and that app doesn't appear.
 4. **Deployments → ⋯ → Redeploy.** Production builds apply database migrations

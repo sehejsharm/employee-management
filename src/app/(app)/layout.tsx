@@ -1,7 +1,8 @@
 import { AppShell } from "@/components/app/app-shell";
 import { getUnreadForSession, requireUser } from "@/lib/auth/current-user";
 import { config as appConfig } from "@/lib/env";
-import { ROLE_LABEL, canAdminister, canAssignTasks, canManagePeople, isFounder, isLeader, isSalesDepartment } from "@/lib/permissions";
+import { crmByRole } from "@/lib/hub/crm-access";
+import { ROLE_LABEL, canAdminister, canAssignTasks, canManagePeople, isFounder, isLeader } from "@/lib/permissions";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   // Both in one round trip: the unread count doesn't wait for the session lookup.
@@ -27,7 +28,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         canAdminister: canAdminister(user),
         canManagePeople: canManagePeople(user),
         canUseHr: founder && !!appConfig.hrConsoleOrigin(),
-        canUseCrm: (founder || isSalesDepartment(user)) && !!appConfig.crmOrigin(),
+        canUseCrm: crmByRole(user) && !!appConfig.crmOrigin(),
+        askCrm: !crmByRole(user) && !!appConfig.crmOrigin() && !!appConfig.hubSecret(),
         canUseMail: user.status === "ACTIVE" && !!appConfig.mailMergeOrigin(),
       }}
       unread={unread}

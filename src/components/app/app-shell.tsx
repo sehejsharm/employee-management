@@ -60,9 +60,39 @@ function NavLink({ onMouseEnter, onTouchStart, onFocus, ...props }: React.Compon
   );
 }
 
+/**
+ * Adds the Sales CRM to the app switcher for people a founder has added there.
+ * Asked after the page loads, so it never slows a page down, and asked again
+ * for a while when the CRM is still starting.
+ */
+function useCrmAccess(flags: ShellFlags): ShellFlags {
+  const [added, setAdded] = React.useState(false);
+  const { askCrm } = flags;
+  React.useEffect(() => {
+    if (!askCrm) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const ask = async (triesLeft: number) => {
+      const access = await fetch("/api/crm-access")
+        .then((r) => (r.ok ? r.json() : { access: null }))
+        .then((r: { access: boolean | null }) => r.access)
+        .catch(() => null);
+      if (stopped) return;
+      if (access === null && triesLeft > 0) timer = setTimeout(() => ask(triesLeft - 1), 5000);
+      else setAdded(access === true);
+    };
+    void ask(6);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [askCrm]);
+  return React.useMemo(() => (askCrm && added ? { ...flags, canUseCrm: true } : flags), [flags, askCrm, added]);
+}
+
 export function AppShell({
   user,
-  flags,
+  flags: given,
   unread,
   children,
 }: {
@@ -71,6 +101,7 @@ export function AppShell({
   unread: number;
   children: React.ReactNode;
 }) {
+  const flags = useCrmAccess(given);
   const nav = React.useMemo(() => navItems(flags), [flags]);
   return (
     <NotificationsProvider initialUnread={unread}>
@@ -268,7 +299,7 @@ function Topbar({ user, nav, flags }: { user: ShellUser; nav: NavItem[]; flags: 
 
 /**
  * The single Focus Realm website's app switcher: lets a founder (or, for the
- * CRM, anyone in Sales; for Mail Merge, anyone) jump to the HR console, the
+ * CRM, anyone in Sales or added there; for Mail Merge, anyone) jump to the HR console, the
  * Sales CRM or Mail Merge, each served from its own origin under /hr, /crm and
  * /mail (src/proxy.ts). Plain <a> tags, not <Link>: this crosses to a different
  * app, not a route within this one, so a client-side transition is wrong here.

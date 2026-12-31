@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getCurrentUser } from "@/lib/auth/current-user";
+import { db } from "@/lib/db";
 import { config as appConfig } from "@/lib/env";
 import { forbiddenPage } from "@/lib/hub/forbidden-page";
 import { signLaunchTicket } from "@/lib/hub/ticket";
@@ -36,11 +37,15 @@ export async function GET(request: NextRequest) {
     });
   }
 
+  // Several people can share one mailbox here, and then it doesn't say which of them this is.
+  const sharedEmail = await db.user.findFirst({ where: { email: user.email, id: { not: user.id } }, select: { id: true } });
+
   const ticket = signLaunchTicket(secret, "mail", {
     employeeCode: user.employeeCode,
     name: `${user.firstName} ${user.lastName}`,
     role: user.role,
     email: user.email,
+    ownEmail: !sharedEmail,
   });
   return to(`/mail/sso?launch=${encodeURIComponent(ticket)}`);
 }

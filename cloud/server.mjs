@@ -1,8 +1,9 @@
 /**
  * The whole Focus Realm website in one container: the Workspace at "/", the HR
- * console at "/hr" and the Sales CRM at "/crm". See cloud/README.md.
+ * console at "/hr", the Sales CRM at "/crm" and Mail Merge at "/mail". See
+ * cloud/README.md.
  *
- * Starts the three apps on private ports, hands each one only its own
+ * Starts the four apps on private ports, hands each one only its own
  * settings, and passes every request to the right one. No dependencies.
  */
 import { spawn } from "node:child_process";
@@ -62,7 +63,7 @@ const HUB_SECRET = process.env.HUB_SECRET?.trim() || derive("hub");
 const CRON_SECRET = derive("jobs");
 const TOKEN = derive("internal");
 
-/** WORKSPACE_DATABASE_URL reaches the Workspace as DATABASE_URL, and nothing else does; likewise HR_ and CRM_. */
+/** WORKSPACE_DATABASE_URL reaches the Workspace as DATABASE_URL, and nothing else does; likewise HR_, CRM_ and MAIL_. */
 function ownSettings(prefix) {
   const out = {};
   for (const [k, v] of Object.entries(process.env)) if (k.startsWith(prefix) && v?.trim()) out[k.slice(prefix.length)] = v.trim();
@@ -83,7 +84,7 @@ const apps = {
       HR_CONSOLE_ORIGIN: "http://127.0.0.1:3001",
       CRM_ORIGIN: "http://127.0.0.1:3002",
     },
-    before: migrateWorkspace,
+    before: (app) => migrate(app, "migrate", app.env.DATABASE_URL),
   },
   hr: {
     label: "HR console",
@@ -104,6 +105,7 @@ const apps = {
     label: "Sales CRM",
     port: 3002,
     prefix: "CRM_",
+    at: "/crm",
     cwd: `${ROOT}/crm`,
     script: "apps/api/dist/index.js",
     needs: ["DATABASE_URL", "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"],
@@ -118,11 +120,31 @@ const apps = {
     // Used unless the CRM_ setting is given.
     defaults: { JWT_SECRET: derive("crm-sessions"), TELEPHONY_WEBHOOK_TOKEN: derive("telephony") },
   },
+  mail: {
+    label: "Mail Merge",
+    port: 3003,
+    prefix: "MAIL_",
+    at: "/mail",
+    cwd: `${ROOT}/mail`,
+    script: "dist/server/server/index.js",
+    needs: ["DATABASE_URL", "APP_SECRET", "SUPABASE_URL", "SUPABASE_SECRET_KEY"],
+    linked: {
+      PUBLIC_URL: `${SITE_URL}/mail`,
+      FOCUS_REALM_HUB_URL: SITE_URL,
+      VITE_BASE_PATH: "/mail/",
+      ON_DEMAND_HOST: "true",
+      HOST: "127.0.0.1",
+      // Checked by /_site/mail, which is called every ten minutes
+      IMAP_POLL_INTERVAL_MS: String(9 * 60_000),
+    },
+    before: (app) => migrate(app, "migrate-mail", app.env.DIRECT_URL),
+  },
 };
 for (const [name, app] of Object.entries(apps)) {
   const own = ownSettings(app.prefix);
   // Vercel's database add-ons use these names; the Workspace accepts either.
   if (app.needs.includes("DATABASE_URL")) own.DATABASE_URL ??= own.POSTGRES_URL ?? own.POSTGRES_PRISMA_URL ?? "";
+  if (name === "mail") prepareMail(own);
   app.name = name;
   app.missing = app.needs.filter((k) => !own[k]).map((k) => app.prefix + k);
   app.env = {
@@ -142,19 +164,42 @@ for (const [name, app] of Object.entries(apps)) {
     SITE_TOKEN: TOKEN,
   };
 }
+
+/**
+ * The previous Mail Merge, on its own address, stays at /mail until the new one
+ * has its settings. From then on the Workspace sends people to the new one.
+ */
+const oldMail = apps.mail.missing.length > 0 && Boolean(apps.workspace.env.MAILMERGE_ORIGIN);
+if (!apps.mail.missing.length) apps.workspace.env.MAILMERGE_ORIGIN = `http://127.0.0.1:${apps.mail.port}`;
+
+/** Mail Merge's settings come from Vercel, where each request had its own small machine. */
+function prepareMail(own) {
+  own.SUPABASE_SECRET_KEY ??= own.SUPABASE_SERVICE_ROLE_KEY ?? "";
+  if (!URL.canParse(own.DATABASE_URL)) return;
+  // One connection was right there. Here one server answers everybody.
+  const url = new URL(own.DATABASE_URL);
+  if (!(Number(url.searchParams.get("connection_limit")) >= 5)) url.searchParams.set("connection_limit", "5");
+  own.DATABASE_URL = url.toString();
+  if (own.DIRECT_URL) return;
+  // Migrations can't go through Supabase's shared pooler (port 6543); the same address on 5432 is for them.
+  if (url.port === "6543") url.port = "5432";
+  url.searchParams.delete("pgbouncer");
+  own.DIRECT_URL = url.toString();
+}
+
 const ready = () => SITE_SECRET.length >= 32;
 
 // --------------------------------------------------------------- start apps
 
-/** Applies new Workspace database migrations, if this version has any, before it serves anyone. */
-async function migrateWorkspace(app) {
-  const wanted = readdirSync(`${ROOT}/migrate/prisma/migrations`, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+/** Applies an app's new database migrations, if this version has any, before it serves anyone. */
+async function migrate(app, folder, databaseUrl) {
+  const wanted = readdirSync(`${ROOT}/${folder}/prisma/migrations`, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
   const { Client } = createRequire(`${ROOT}/crm/package.json`)("pg");
-  const url = new URL(app.env.DATABASE_URL);
+  const url = new URL(databaseUrl);
   const local = ["localhost", "127.0.0.1"].includes(url.hostname) || url.searchParams.get("sslmode") === "disable";
   url.searchParams.delete("sslmode");
   url.searchParams.delete("sslrootcert");
-  url.searchParams.delete("channel_binding");
+  for (const k of ["channel_binding", "pgbouncer", "connection_limit", "schema"]) url.searchParams.delete(k);
   // Only names of already-applied migrations are read here; Prisma makes its own connection.
   const client = new Client({ connectionString: url.toString(), ssl: local ? false : { rejectUnauthorized: false }, connectionTimeoutMillis: 10_000 });
   let done = [];
@@ -168,9 +213,9 @@ async function migrateWorkspace(app) {
   }
   const todo = wanted.filter((m) => !done.includes(m));
   if (!todo.length) return;
-  log(`workspace: applying ${todo.length} database migration(s): ${todo.join(", ")}`);
+  log(`${app.name}: applying ${todo.length} database migration(s): ${todo.join(", ")}`);
   await new Promise((resolve, reject) => {
-    const p = spawn(process.execPath, ["node_modules/prisma/build/index.js", "migrate", "deploy"], { cwd: `${ROOT}/migrate`, env: app.env, stdio: "inherit" });
+    const p = spawn(process.execPath, ["node_modules/prisma/build/index.js", "migrate", "deploy"], { cwd: `${ROOT}/${folder}`, env: app.env, stdio: "inherit" });
     p.on("error", reject);
     p.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`migrations failed (exit ${code})`))));
   });
@@ -295,6 +340,27 @@ async function runJobs(now = new Date()) {
   return results;
 }
 
+/**
+ * A second Cloud Scheduler job calls /_site/mail every ten minutes. Mail Merge
+ * then sends what is due and looks for replies; it knows what is left to do, so
+ * an extra call does nothing.
+ */
+let mailCheckedAt = 0;
+async function wakeMail() {
+  const { mail } = apps;
+  if (mail.missing.length || Date.now() - mailCheckedAt < 60_000) return true;
+  mailCheckedAt = Date.now();
+  try {
+    await start(mail);
+    const res = await fetch(`http://127.0.0.1:${mail.port}/api/internal/tick?async=true`, { headers: { Authorization: `Bearer ${CRON_SECRET}` }, signal: AbortSignal.timeout(60_000) });
+    if (!res.ok) log(`mail tick: ${res.status} ${(await res.text()).slice(0, 500)}`);
+    return res.ok;
+  } catch (e) {
+    log(`mail tick failed: ${e.message}`);
+    return false;
+  }
+}
+
 // -------------------------------------------------------------------- pages
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -315,7 +381,7 @@ async function statusPage(res) {
     const state = !ready()
       ? "Waiting for SITE_SECRET"
       : a.missing.length
-        ? `Missing: ${a.missing.map((m) => `<code>${m}</code>`).join(", ")}`
+        ? `${a.name === "mail" && oldMail ? "The previous version is in use. The new one is waiting for" : "Missing"}: ${a.missing.map((m) => `<code>${m}</code>`).join(", ")}`
         : a.problem
           ? "Could not start. Open the service's Logs in Google Cloud for the reason."
           : a.running
@@ -323,7 +389,7 @@ async function statusPage(res) {
             : "Still starting; refresh in a minute";
     return `<tr><td>${a.label}</td><td>${state}</td></tr>`;
   });
-  const complete = ready() && Object.values(apps).every((a) => !a.missing.length);
+  const complete = ready() && Object.values(apps).every((a) => !a.missing.length || (a.name === "mail" && oldMail));
   const title = !complete ? "Some settings are missing" : Object.values(apps).some((a) => a.problem) ? "An app could not start" : "All settings are in place";
   const secret = ready() ? "" : `<p><code>SITE_SECRET</code> ${SITE_SECRET ? "is too short: it needs at least 32 characters" : "is missing"}.</p>`;
   page(res, 200, title, `${secret}<table>${rows.join("")}</table><p>Address: ${esc(SITE_URL)}</p>`);
@@ -333,6 +399,7 @@ async function statusPage(res) {
 
 function route(path) {
   if (path === "/crm" || path.startsWith("/crm/")) return apps.crm;
+  if ((path === "/mail" || path.startsWith("/mail/")) && !oldMail) return apps.mail;
   if (path === "/hr" || ["/hr/", "/hr-static/", "/api/onboarding/", "/onboarding/"].some((p) => path.startsWith(p)) || path === "/onboarding") return apps.hr;
   return apps.workspace;
 }
@@ -357,9 +424,9 @@ function forward(app, path, req, res) {
     const out = strip(from.headers);
     // Next.js builds some redirects from its own private address; keep visitors on this website.
     if (out.location) out.location = out.location.replace(PRIVATE_ADDRESS, "") || "/";
-    if (app === apps.crm && path.startsWith("/assets/") && from.statusCode === 200) out["cache-control"] = "public, max-age=31536000, immutable";
+    if (app.at && path.startsWith("/assets/") && from.statusCode === 200) out["cache-control"] = "public, max-age=31536000, immutable";
     const zip =
-      app === apps.crm && req.method !== "HEAD" && from.statusCode === 200 && !out["content-encoding"] &&
+      app.at && req.method !== "HEAD" && from.statusCode === 200 && !out["content-encoding"] &&
       COMPRESSIBLE.test(out["content-type"] ?? "") && /\bgzip\b/.test(req.headers["accept-encoding"] ?? "");
     if (zip) {
       delete out["content-length"];
@@ -383,7 +450,7 @@ function forward(app, path, req, res) {
 }
 
 const sorry = (app, res) =>
-  page(res, 503, `The ${app.label} isn't available right now`, `<p>Wait a few seconds, then <a href="">try again</a>. If it keeps happening, tell a founder.</p>`, { "Retry-After": "5" });
+  page(res, 503, `${app.at === "/mail" ? "" : "The "}${app.label} isn't available right now`, `<p>Wait a few seconds, then <a href="">try again</a>. If it keeps happening, tell a founder.</p>`, { "Retry-After": "5" });
 
 async function handle(req, res) {
   const [path] = req.url.split("?");
@@ -395,6 +462,7 @@ async function handle(req, res) {
       res.writeHead(results.every((r) => r.ok) ? 200 : 500, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ results }));
     }
+    if (path === "/_site/mail" && ready()) return res.writeHead((await wakeMail()) ? 204 : 500).end();
     if (ready() && isInternal(req)) {
       if (path === "/_site/busy") {
         const q = new URL(req.url, "http://x").searchParams;
@@ -421,7 +489,7 @@ async function handle(req, res) {
   }
 
   const app = route(path);
-  if (app.missing.length) return page(res, 503, `The ${app.label} isn't set up yet`, `<p>A founder can see what's missing on the <a href="/_site/status">setup page</a>.</p>`);
+  if (app.missing.length) return page(res, 503, `${app.at === "/mail" ? "" : "The "}${app.label} isn't set up yet`, `<p>A founder can see what's missing on the <a href="/_site/status">setup page</a>.</p>`);
   if (!app.running) {
     try {
       await start(app);
@@ -429,7 +497,7 @@ async function handle(req, res) {
       return sorry(app, res);
     }
   }
-  forward(app, app === apps.crm ? req.url.slice("/crm".length).replace(/^(?!\/)/, "/") : req.url, req, res);
+  forward(app, app.at ? req.url.slice(app.at.length).replace(/^(?!\/)/, "/") : req.url, req, res);
 }
 
 let stopping = false;

@@ -1,0 +1,62 @@
+# Puts new versions of Mail Merge on the website once they pass. See cloud/mail/README.md.
+name: Mail Merge updates
+
+on:
+  schedule:
+    - cron: "11,41 * * * *"
+  workflow_dispatch:
+
+concurrency: mail-merge-updates
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Look for a new version
+        id: new
+        run: |
+          latest=$(git ls-remote https://github.com/Lopezzz56/Fr-Mailer refs/heads/main | cut -f1)
+          echo "$latest" | grep -qE '^[0-9a-f]{40}$'
+          [ "$latest" = "$(cat cloud/mail/version)" ] || echo "version=$latest" >> "$GITHUB_OUTPUT"
+
+      # The new code runs in a container without this repository's access token.
+      - name: Build and test it
+        if: steps.new.outputs.version
+        env:
+          VERSION: ${{ steps.new.outputs.version }}
+        run: |
+          docker network create test
+          docker run -d --name db --network test -e POSTGRES_PASSWORD=postgres postgres:16-alpine
+          docker run --rm --network test -v "$PWD/cloud/mail:/integration:ro" \
+            -e VERSION -e VITE_BASE_PATH=/mail/ \
+            -e TEST_DATABASE_URL=postgresql://postgres:postgres@db:5432/fr_mailer_test \
+            node:22-bookworm sh -euc '
+              /integration/fetch.sh /src "$VERSION"
+              cd /src
+              npm ci --no-audit --no-fund
+              npm run build
+              npx vitest run src/shared/hub.test.ts src/server/services/background
+              npm run test:integration -- src/server/services/hub-sso.int.test.ts
+              # Starts the way it does on the website: without the development packages
+              npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+              export NODE_ENV=production PORT=3003 DATABASE_URL="$TEST_DATABASE_URL" APP_SECRET=0123456789abcdef0123456789abcdef
+              node dist/server/server/index.js &
+              curl -sf --retry 20 --retry-delay 1 --retry-connrefused localhost:3003/health'
+
+      - name: Use it
+        if: steps.new.outputs.version
+        env:
+          VERSION: ${{ steps.new.outputs.version }}
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$VERSION" > cloud/mail/version
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Update Mail Merge to ${VERSION:0:7}" cloud/mail/version
+          git push "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" "HEAD:$GITHUB_REF_NAME"

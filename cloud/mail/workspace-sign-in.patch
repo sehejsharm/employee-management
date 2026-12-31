@@ -1,0 +1,1912 @@
+diff --git a/.env.example b/.env.example
+index 9ff71cf80d0f8b16b04c57e71656e18e0add6c64..84baa5a7e13d60b587f90fca7ac1858b1ec4496e 100644
+--- a/.env.example
++++ b/.env.example
+@@ -66,6 +66,14 @@ IMAP_POLL_INTERVAL_SECONDS=120
+ # ---------------------------------------------------------------------------
+ CRON_SECRET=
+ 
++# ---------------------------------------------------------------------------
++# Focus Realm website only (Google Cloud Run). See docs/AUTH.md.
++# ---------------------------------------------------------------------------
++# ON_DEMAND_HOST=true
++# VITE_BASE_PATH=/mail/
++# FOCUS_REALM_HUB_SECRET=
++# FOCUS_REALM_HUB_URL=
++
+ # ---------------------------------------------------------------------------
+ # Optional: "Write it for me" drafts templates with Google Gemini (https://aistudio.google.com/apikey).
+ # Sent to Google: the brief, an optional example email, and merge-field names with coverage %.
+diff --git a/docs/AUTH.md b/docs/AUTH.md
+index eac51493d5505fc8bae6f059583cb09d8d54940b..f57f833b414464e0251a078605db027ea1478f68 100644
+--- a/docs/AUTH.md
++++ b/docs/AUTH.md
+@@ -25,6 +25,19 @@ Rules:
+ - Invites and password resets use single-use hashed tokens. Invites last 7 days, resets 24 hours. Creating a new token invalidates the previous one.
+ - Changing or resetting a password signs out every other session.
+ 
++## Signing in through the Focus Realm Workspace
++
++Mail Merge can be part of the Focus Realm website, at `<Workspace>/mail`. People then use their **Workspace ID** (`FR-0042`) and password. This is on when `FOCUS_REALM_HUB_SECRET` and `FOCUS_REALM_HUB_URL` are both set; otherwise everything else on this page applies unchanged.
++
++1. The Workspace's `/launch/mail` checks the person is signed in, then opens `/mail/sso?launch=<ticket>`. The ticket is signed with the shared secret, lasts a minute and works once (`src/server/services/hub-service.ts`).
++2. The account is found by Workspace ID. Failing that, an account from before that was made with the person's own email is linked, so their campaigns stay theirs. The Workspace says whether an email is one person's (`ownEmail`), because mailboxes there can be shared. A founder's account is only linked to a founder. Otherwise a new account is made.
++3. Workspace founders are founders here, and lose that role here when they lose it there (never the last one). Founders here still choose who is Founder Office or Employee.
++4. Sessions last 12 hours, in the cookie `fr_mail_session` on `/mail`.
++
++What changes: this app's own passwords, invites and reset links are off (`403`). Settings → Team shows Workspace IDs, and a founder can move an ID to another account there. Every activity entry keeps the Workspace ID and name of whoever did it, and sign-ins and sign-outs can be shown.
++
++Accounts need a unique email, so someone without one of their own gets `fr-0042@no-email.invalid`, which is never shown.
++
+ ## Getting people in
+ 
+ - **First founder:** `npm run user:create -- --email … --name "…" --role FOUNDER` prints an invite link.
+diff --git a/package-lock.json b/package-lock.json
+index 65f079e1233d8289c37258282583a3ffc5b46c6a..31d2b0550a2e28d2546cf7c81d163ef37fb2a818 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -14,6 +14,7 @@
+         "@vercel/functions": "^3.9.11",
+         "csv-parse": "^7.0.3",
+         "disposable-email-domains": "^1.0.62",
++        "dotenv": "^18.0.9",
+         "express": "^4.19.2",
+         "imapflow": "^1.0.191",
+         "lucide-react": "^1.61.0",
+@@ -39,7 +40,6 @@
+         "@vitejs/plugin-react": "^5.2.0",
+         "autoprefixer": "^10.4.16",
+         "concurrently": "^8.2.2",
+-        "dotenv": "^18.0.9",
+         "postcss": "^8.4.31",
+         "prettier": "^3.3.3",
+         "prisma": "^5.18.0",
+@@ -2616,7 +2616,6 @@
+       "version": "18.0.9",
+       "resolved": "https://registry.npmjs.org/dotenv/-/dotenv-18.0.9.tgz",
+       "integrity": "sha512-3fVOW4cB02R066PUSwn8O4TJyz9NckQl7F81blIbaq9jKBm2tSmOKky7ZHIXzGvkVPXCSn6jkpziBPZdGFs8Tw==",
+-      "dev": true,
+       "license": "BSD-2-Clause",
+       "bin": {
+         "dotenv": "dist/index.cjs"
+diff --git a/package.json b/package.json
+index 0778d4c591ff958abc44ec27ec5d38a07a6e985b..023458184f3ab2bb00069f5d430345e0985c94ba 100644
+--- a/package.json
++++ b/package.json
+@@ -31,6 +31,7 @@
+     "@vercel/functions": "^3.9.11",
+     "csv-parse": "^7.0.3",
+     "disposable-email-domains": "^1.0.62",
++    "dotenv": "^18.0.9",
+     "express": "^4.19.2",
+     "imapflow": "^1.0.191",
+     "lucide-react": "^1.61.0",
+@@ -56,7 +57,6 @@
+     "@vitejs/plugin-react": "^5.2.0",
+     "autoprefixer": "^10.4.16",
+     "concurrently": "^8.2.2",
+-    "dotenv": "^18.0.9",
+     "postcss": "^8.4.31",
+     "prettier": "^3.3.3",
+     "prisma": "^5.18.0",
+diff --git a/prisma/migrations/20261104120000_backfill_schema_columns/migration.sql b/prisma/migrations/20261104120000_backfill_schema_columns/migration.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..567d6de21aeabbf440a8c4cf69cbf35a50ce4e49
+--- /dev/null
++++ b/prisma/migrations/20261104120000_backfill_schema_columns/migration.sql
+@@ -0,0 +1,14 @@
++-- Columns that schema.prisma already declared but no earlier migration created.
++-- IF NOT EXISTS: a database brought up with `prisma db push` may already have them.
++
++-- AlterTable
++ALTER TABLE "campaign_recipient_overrides" ADD COLUMN IF NOT EXISTS "customBodyHtml" TEXT,
++ADD COLUMN IF NOT EXISTS "customBodyText" TEXT,
++ADD COLUMN IF NOT EXISTS "customSubject" TEXT;
++
++-- AlterTable
++ALTER TABLE "campaigns" ADD COLUMN IF NOT EXISTS "fromEmail" TEXT;
++
++-- AlterTable
++ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "senderName" TEXT,
++ADD COLUMN IF NOT EXISTS "sendingEmail" TEXT;
+diff --git a/prisma/migrations/20261231120000_workspace_sign_in/migration.sql b/prisma/migrations/20261231120000_workspace_sign_in/migration.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..2924e74017b748b741fa43cfd5601d2edb320a38
+--- /dev/null
++++ b/prisma/migrations/20261231120000_workspace_sign_in/migration.sql
+@@ -0,0 +1,21 @@
++-- Sign-in through the Focus Realm Workspace. See docs/AUTH.md.
++-- employeeCode links an account to its Workspace ID (FR-0042); used_hub_tickets makes each sign-in
++-- ticket work once. Only adds things, so a deployment without this change keeps working.
++
++-- AlterTable
++ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "employeeCode" TEXT;
++
++-- CreateTable
++CREATE TABLE IF NOT EXISTS "used_hub_tickets" (
++    "tokenHash" TEXT NOT NULL,
++    "expiresAt" TIMESTAMPTZ NOT NULL,
++    "createdAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "used_hub_tickets_pkey" PRIMARY KEY ("tokenHash")
++);
++
++-- CreateIndex
++CREATE INDEX IF NOT EXISTS "used_hub_tickets_expiresAt_idx" ON "used_hub_tickets"("expiresAt");
++
++-- CreateIndex
++CREATE UNIQUE INDEX IF NOT EXISTS "users_employeeCode_key" ON "users"("employeeCode");
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 4f027ea13258e5f7cc25fae71dc204e1d40829cc..2244ba6ad2be82c8ce1950f29fdb33485de719c8 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -692,6 +692,8 @@ model Enrichment {
+ model User {
+   id           String     @id @default(cuid())
+   email        String     @unique @db.Citext
++  // Workspace ID (FR-0042) of people who sign in through the Focus Realm Workspace
++  employeeCode String?    @unique
+   name         String
+   role         UserRole   @default(EMPLOYEE)
+   status       UserStatus @default(INVITED)
+@@ -863,6 +865,16 @@ model AuditLog {
+   @@map("audit_logs")
+ }
+ 
++// Workspace sign-in tickets already used, kept until they expire
++model UsedHubTicket {
++  tokenHash String   @id
++  expiresAt DateTime @db.Timestamptz
++  createdAt DateTime @default(now()) @db.Timestamptz
++
++  @@index([expiresAt])
++  @@map("used_hub_tickets")
++}
++
+ // Small key/value state, e.g. the IMAP monitor's last processed UID
+ model Setting {
+   id        String   @id @default(cuid())
+diff --git a/src/client/App.tsx b/src/client/App.tsx
+index 54846989f22a74c6a9eed0c219366016b8450930..885e0126b61650455f391f262dbfef960f391f0f 100644
+--- a/src/client/App.tsx
++++ b/src/client/App.tsx
+@@ -52,6 +52,7 @@ const router = createBrowserRouter([
+     errorElement: <RouteError />,
+     children: [
+       { path: "/login", lazy: page(() => import("./pages/auth/LoginPage"), (m) => m.LoginPage) },
++      { path: "/sso", lazy: page(() => import("./pages/auth/SsoPage"), (m) => m.SsoPage) },
+       { path: "/accept-invite", lazy: page(() => import("./pages/auth/TokenPages"), (m) => m.AcceptInvitePage) },
+       { path: "/reset-password", lazy: page(() => import("./pages/auth/TokenPages"), (m) => m.ResetPasswordPage) },
+       {
+@@ -83,7 +84,7 @@ const router = createBrowserRouter([
+       },
+     ],
+   },
+-]);
++], { basename: import.meta.env.BASE_URL.replace(/(.)\/$/, "$1") });
+ 
+ export default function App() {
+   return (
+diff --git a/src/client/components/brand/FocusRealmLogo.tsx b/src/client/components/brand/FocusRealmLogo.tsx
+index 674704e0c6349996a8be2e86ee2e2c73e450ca45..bcd11dd07057dac8276ff27bae8df13fa6c48a8a 100644
+--- a/src/client/components/brand/FocusRealmLogo.tsx
++++ b/src/client/components/brand/FocusRealmLogo.tsx
+@@ -38,7 +38,7 @@ export function FocusRealmLogo({
+       aria-hidden={title ? undefined : true}
+     >
+       <img
+-        src="/focusrealm_logo.png"
++        src={`${import.meta.env.BASE_URL}focusrealm_logo.png`}
+         alt={title ?? "FocusRealm"}
+         width={size}
+         height={size}
+diff --git a/src/client/components/campaigns/RecipientsPanel.tsx b/src/client/components/campaigns/RecipientsPanel.tsx
+index 4fa5d9dd2cd0056cdccf31c47360b005ccde5ea2..7c7aaff0d26d745948524d1e835a1e0b7b5be939 100644
+--- a/src/client/components/campaigns/RecipientsPanel.tsx
++++ b/src/client/components/campaigns/RecipientsPanel.tsx
+@@ -27,7 +27,7 @@ import {
+   type ConversationDto,
+   type ConversationStatus,
+ } from "@shared/types";
+-import { api, errorMessage } from "../../lib/api";
++import { api, apiUrl, errorMessage } from "../../lib/api";
+ import { useInvalidate, useCampaignRecipients, type SendDetail } from "../../lib/queries";
+ import { useDebounced } from "../../lib/hooks";
+ import { useAuth } from "../../lib/auth";
+@@ -1104,7 +1104,7 @@ export function RecipientsPanel({
+               className="w-full sm:w-64"
+             />
+             <a
+-              href={`/api/campaigns/${campaignId}/export`}
++              href={apiUrl(`/api/campaigns/${campaignId}/export`)}
+               className={cn(buttonClasses("secondary", "md"), "w-full sm:w-auto justify-center")}
+               download
+             >
+diff --git a/src/client/components/layout/AppShell.tsx b/src/client/components/layout/AppShell.tsx
+index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69dd4a7727 100644
+--- a/src/client/components/layout/AppShell.tsx
++++ b/src/client/components/layout/AppShell.tsx
+@@ -2,9 +2,12 @@
+ import { useEffect, useRef, useState } from "react";
+ import { Link, NavLink, Outlet, useNavigation } from "react-router-dom";
+ import {
++  Briefcase,
+   ChevronRight,
++  Handshake,
+   FileText,
+   LayoutDashboard,
++  LayoutGrid,
+   LogOut,
+   Send,
+   Settings,
+@@ -13,8 +16,10 @@ import {
+ } from "lucide-react";
+ import { cn } from "../../lib/cn";
+ import { useAuth } from "../../lib/auth";
++import { useHubUrl } from "../../lib/hub";
+ import { initials } from "../../lib/format";
+ import { ROLE_LABELS } from "@shared/auth";
++import { describeLogin } from "@shared/hub";
+ import { BrandLockup } from "./Brand";
+ import { ThemeToggle } from "../ui/ThemeToggle";
+ import { NotificationsButton } from "../ui/NotificationsButton";
+@@ -112,6 +117,7 @@ function NavItemLink({ item }: { item: NavItem }) {
+ 
+ function UserCard() {
+   const { user, logout } = useAuth();
++  const hubUrl = useHubUrl().data;
+   const [open, setOpen] = useState(false);
+   const ref = useRef<HTMLDivElement>(null);
+ 
+@@ -150,7 +156,7 @@ function UserCard() {
+         >
+           <div className="border-b border-line px-3 py-2">
+             <p className="truncate text-xs font-semibold text-ink">{user.name}</p>
+-            <p className="truncate text-2xs text-ink-subtle">{user.email}</p>
++            <p className="truncate text-2xs text-ink-subtle">{describeLogin(user)}</p>
+             <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+               <span className="inline-block rounded bg-surface-sunken px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                 {ROLE_LABELS[user.role]}
+@@ -168,7 +174,7 @@ function UserCard() {
+             onClick={() => setOpen(false)}
+             className="block rounded-lg px-3 py-2 text-[13px] font-medium text-ink transition-colors hover:bg-surface-muted mt-1"
+           >
+-            Account & password
++            {hubUrl ? "Account" : "Account & password"}
+           </NavLink>
+           <button
+             role="menuitem"
+@@ -183,6 +189,42 @@ function UserCard() {
+   );
+ }
+ 
++/** The other Focus Realm apps on the same website. Each checks for itself who may open it. */
++function HubLinks({ compact = false }: { compact?: boolean }) {
++  const { user } = useAuth();
++  const hubUrl = useHubUrl().data;
++  if (!hubUrl) return null;
++  const links = [
++    { href: `${hubUrl}/`, label: "Workspace", icon: LayoutGrid },
++    ...(user?.role === "FOUNDER"
++      ? [
++          { href: `${hubUrl}/launch/hr`, label: "HR console", icon: Briefcase },
++          { href: `${hubUrl}/launch/crm`, label: "Sales CRM", icon: Handshake },
++        ]
++      : []),
++  ];
++  if (compact) {
++    return (
++      <a href={links[0]!.href} aria-label="Back to the Workspace" className="flex h-9 w-9 items-center justify-center rounded-full text-ink-subtle transition-colors hover:bg-surface-muted hover:text-ink">
++        <LayoutGrid className="h-4 w-4" />
++      </a>
++    );
++  }
++  return (
++    <div>
++      <p className="mb-2 px-3 text-2xs font-bold uppercase tracking-[0.14em] text-ink-faint">Focus Realm</p>
++      <div className="space-y-1">
++        {links.map(({ href, label, icon: Icon }) => (
++          <a key={label} href={href} className="group flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-[13px] font-medium text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink">
++            <Icon className="h-4 w-4 shrink-0 text-ink-faint group-hover:text-brand" aria-hidden="true" />
++            {label}
++          </a>
++        ))}
++      </div>
++    </div>
++  );
++}
++
+ function SidebarContent() {
+   const { user } = useAuth();
+   const sections = getNavSections();
+@@ -210,6 +252,7 @@ function SidebarContent() {
+             </div>
+           </div>
+         ))}
++        <HubLinks />
+       </nav>
+       <div className="space-y-1.5 border-t border-line p-3">
+         <NavItemLink item={{ to: settingsPath, label: "Settings", icon: Settings }} />
+@@ -319,6 +362,7 @@ export function AppShell() {
+         <header className="sticky top-0 z-dropdown flex h-14 w-full items-center justify-between border-b border-line bg-surface/95 px-4 backdrop-blur-md lg:hidden">
+           <BrandLockup size="md" />
+           <div className="flex items-center gap-2">
++            <HubLinks compact />
+             <Link
+               to={settingsPath}
+               aria-label="Settings"
+diff --git a/src/client/lib/api.ts b/src/client/lib/api.ts
+index ad1fa6da50597bab0f235ac03038eb265e9d25d4..c9d0a483796e17442ac47cee203cbc33fe55e40e 100644
+--- a/src/client/lib/api.ts
++++ b/src/client/lib/api.ts
+@@ -53,10 +53,13 @@ async function parse<T>(res: Response, isWrite: boolean): Promise<ApiEnvelope<T>
+   return body as ApiEnvelope<T>;
+ }
+ 
++/** An app path ("/api/…") under the address the client is served from ("/" or "/mail/") */
++export const apiUrl = (path: string) => import.meta.env.BASE_URL + path.slice(1);
++
+ async function executeRequest<T>(endpoint: string, init: RequestInit = {}, isWrite = false): Promise<ApiEnvelope<T>> {
+   let res: Response;
+   try {
+-    res = await fetch(endpoint, { credentials: "same-origin", ...init });
++    res = await fetch(apiUrl(endpoint), { credentials: "same-origin", ...init });
+   } catch {
+     throw new ApiError(
+       0,
+diff --git a/src/client/lib/auth.tsx b/src/client/lib/auth.tsx
+index 93eb16da3590485bf8644fa6fdebe68039c1a1f2..9b4e095d0e34310394a4c275ba77bfbce630a31e 100644
+--- a/src/client/lib/auth.tsx
++++ b/src/client/lib/auth.tsx
+@@ -2,6 +2,7 @@
+ import { createContext, useContext, useState, type ReactNode } from "react";
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { api, ApiError } from "./api";
++import { useHubUrl } from "./hub";
+ import { canAct, type LoginInput, type Permission, type SessionUser } from "@shared/auth";
+ 
+ export type AuthStatus = "loading" | "authenticated" | "anonymous" | "unavailable";
+@@ -18,6 +19,8 @@ interface AuthContextValue {
+   logout: () => Promise<void>;
+   /** After accepting an invite / resetting a password the server already set the session */
+   refresh: () => Promise<unknown>;
++  /** After signing in through the Workspace: the server set the session and returned the user */
++  adopt: (user: SessionUser) => void;
+   retry: () => void;
+ }
+ 
+@@ -61,6 +64,7 @@ async function fetchMe(): Promise<SessionUser | null> {
+ 
+ export function AuthProvider({ children }: { children: ReactNode }) {
+   const qc = useQueryClient();
++  const hubUrl = useHubUrl().data;
+   const me = useQuery({
+     queryKey: meQueryKey,
+     queryFn: fetchMe,
+@@ -102,8 +106,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
+     },
+     logout: async () => {
+       await logout.mutateAsync();
++      if (hubUrl) window.location.assign(hubUrl);
+     },
+     refresh: () => qc.invalidateQueries({ queryKey: meQueryKey }),
++    adopt: (signedIn) => {
++      setSignedOut(false);
++      setCachedUser(signedIn);
++      qc.setQueryData(meQueryKey, signedIn);
++    },
+     retry: () => void me.refetch(),
+   };
+ 
+diff --git a/src/client/lib/hub.ts b/src/client/lib/hub.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..57f66c6100599975dc83b94dce40ee27f1990e3e
+--- /dev/null
++++ b/src/client/lib/hub.ts
+@@ -0,0 +1,38 @@
++// The Focus Realm website: where the Workspace is, if people sign in there
++import { useQuery } from "@tanstack/react-query";
++import type { AuthModeDto } from "@shared/hub";
++import { api } from "./api";
++
++export function useHubUrl() {
++  return useQuery({
++    queryKey: ["auth", "mode"],
++    queryFn: async () => (await api.get<AuthModeDto>("/api/auth/mode")).data.hubUrl,
++    staleTime: Infinity,
++    gcTime: Infinity,
++  });
++}
++
++/** Checks the person's Workspace sign-in, then brings them back here signed in */
++export const signInUrl = (hubUrl: string) => `${hubUrl}/launch/mail`;
++
++const RETURN_KEY = "mail:return";
++const SENT_KEY = "mail:sent-to-sign-in";
++
++/**
++ * Sends the person to sign in, and remembers the page they wanted. Returns false if that just happened
++ * and they came back signed out (blocked cookies, for example), so the browser doesn't go round in circles.
++ */
++export function goToSignIn(hubUrl: string, from: string): boolean {
++  sessionStorage.setItem(RETURN_KEY, from);
++  if (Date.now() - Number(sessionStorage.getItem(SENT_KEY) ?? 0) < 20_000) return false;
++  sessionStorage.setItem(SENT_KEY, String(Date.now()));
++  window.location.replace(signInUrl(hubUrl));
++  return true;
++}
++
++/** The page the person wanted before signing in */
++export function takeReturnPath(): string {
++  const path = sessionStorage.getItem(RETURN_KEY) ?? "/";
++  sessionStorage.removeItem(RETURN_KEY);
++  return path.startsWith("/") ? path : "/";
++}
+diff --git a/src/client/lib/queries.ts b/src/client/lib/queries.ts
+index 86afbbf8a18040e3d5905dd9336bb7bc067807ae..f1ca7290256ac3ac6128f4ce354838bff50b329a 100644
+--- a/src/client/lib/queries.ts
++++ b/src/client/lib/queries.ts
+@@ -57,7 +57,7 @@ export const keys = {
+   mailbox: ["mailbox"] as const,
+   notifications: ["notifications"] as const,
+   team: ["team"] as const,
+-  activity: (page: number) => ["activity", page] as const,
++  activity: (page: number, signIns: boolean) => ["activity", page, signIns] as const,
+   templateAnalytics: (p: Record<string, unknown> = {}) => ["analytics", "templates", p] as const,
+ };
+ 
+@@ -277,8 +277,8 @@ export const useMailbox = () =>
+ export const useTeam = (enabled = true) =>
+   useQuery({ queryKey: keys.team, queryFn: () => api.get<TeamMemberDto[]>("/api/users"), enabled, staleTime: 30_000 });
+ 
+-export const useActivity = (page: number, enabled = true) =>
+-  useQuery({ queryKey: keys.activity(page), queryFn: () => api.get<ActivityDto[]>(`/api/activity${qs({ page, pageSize: 30 })}`), enabled, placeholderData: keepPreviousData, staleTime: 15_000 });
++export const useActivity = (page: number, enabled = true, signIns = false) =>
++  useQuery({ queryKey: keys.activity(page, signIns), queryFn: () => api.get<ActivityDto[]>(`/api/activity${qs({ page, pageSize: 30, signIns: signIns ? "true" : undefined })}`), enabled, placeholderData: keepPreviousData, staleTime: 15_000 });
+ 
+ export const useNotifications = () =>
+   useQuery({
+diff --git a/src/client/pages/auth/LoginPage.tsx b/src/client/pages/auth/LoginPage.tsx
+index a4a48876496c4f554e696c97fb61cb42167457ac..6cee0c36e2bd4e2f77775dd916fa7e198280108c 100644
+--- a/src/client/pages/auth/LoginPage.tsx
++++ b/src/client/pages/auth/LoginPage.tsx
+@@ -1,18 +1,35 @@
+-import { useState, type FormEvent } from "react";
++import { useEffect, useState, type FormEvent } from "react";
+ import { Navigate, useLocation, useNavigate } from "react-router-dom";
+ import { AuthLayout } from "../../components/layout/AuthLayout";
+-import { Button } from "../../components/ui/Button";
++import { Button, buttonClasses } from "../../components/ui/Button";
+ import { PasswordField, TextField } from "../../components/ui/Field";
+ import { FocusRealmLoader } from "../../components/brand/FocusRealmLoader";
+ import { Callout } from "../../components/ui/Feedback";
+ import { useAuth } from "../../lib/auth";
++import { goToSignIn, signInUrl, useHubUrl } from "../../lib/hub";
+ import { errorMessage } from "../../lib/api";
+ import { useTitle } from "../../lib/hooks";
+ import { LoginSchema } from "@shared/auth";
+ 
++/** On the Focus Realm website people sign in with their Workspace ID and password, on its page */
++function WorkspaceSignIn({ hubUrl, from }: { hubUrl: string; from: string }) {
++  const [cameBack, setCameBack] = useState(false);
++  useEffect(() => setCameBack(!goToSignIn(hubUrl, from)), [hubUrl, from]);
++
++  if (!cameBack) return <FocusRealmLoader status="Taking you to sign in…" />;
++  return (
++    <AuthLayout title="Sign in" description="Use your Focus Realm ID and password." footer="Forgot your password? Ask a founder to reset it in the HR console.">
++      <a href={signInUrl(hubUrl)} className={buttonClasses("primary", "md", "h-10 w-full")}>
++        Sign in with Focus Realm
++      </a>
++    </AuthLayout>
++  );
++}
++
+ export function LoginPage() {
+   useTitle("Sign in");
+   const { status, login } = useAuth();
++  const hub = useHubUrl();
+   const navigate = useNavigate();
+   const from = (useLocation().state as { from?: string } | null)?.from ?? "/";
+   const [email, setEmail] = useState("");
+@@ -24,6 +41,8 @@ export function LoginPage() {
+ 
+   if (entering) return <FocusRealmLoader status="Opening your workspace…" />;
+   if (status === "authenticated") return <Navigate to={from} replace />;
++  if (hub.isPending) return <FocusRealmLoader status="Checking how to sign in…" />;
++  if (hub.data) return <WorkspaceSignIn hubUrl={hub.data} from={from} />;
+ 
+   const submit = async (e: FormEvent) => {
+     e.preventDefault();
+diff --git a/src/client/pages/auth/SsoPage.tsx b/src/client/pages/auth/SsoPage.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..41d16ffd690f713e15fb0c12daa03da4be85eb10
+--- /dev/null
++++ b/src/client/pages/auth/SsoPage.tsx
+@@ -0,0 +1,51 @@
++// /sso?launch=<ticket> — where the Workspace sends people who open Mail Merge
++import { useEffect, useState } from "react";
++import { useNavigate, useSearchParams } from "react-router-dom";
++import { useQuery } from "@tanstack/react-query";
++import { AuthLayout } from "../../components/layout/AuthLayout";
++import { buttonClasses } from "../../components/ui/Button";
++import { Callout } from "../../components/ui/Feedback";
++import { FocusRealmLoader } from "../../components/brand/FocusRealmLoader";
++import { api, errorMessage } from "../../lib/api";
++import { useAuth } from "../../lib/auth";
++import { signInUrl, takeReturnPath, useHubUrl } from "../../lib/hub";
++import { useTitle } from "../../lib/hooks";
++import type { SessionUser } from "@shared/auth";
++
++export function SsoPage() {
++  useTitle("Signing in");
++  const ticket = useSearchParams()[0].get("launch") ?? "";
++  const navigate = useNavigate();
++  const { adopt } = useAuth();
++  const [returnPath] = useState(takeReturnPath);
++  const hubUrl = useHubUrl().data;
++  // A ticket works once, so this never runs again for the same one
++  const signIn = useQuery({
++    queryKey: ["auth", "sso", ticket],
++    queryFn: async () => (await api.post<SessionUser>("/api/auth/hub", { ticket })).data,
++    retry: false,
++    staleTime: Infinity,
++    refetchOnMount: false,
++    refetchOnReconnect: false,
++  });
++
++  useEffect(() => {
++    if (!signIn.data) return;
++    adopt(signIn.data);
++    navigate(returnPath, { replace: true });
++  }, [signIn.data, adopt, navigate, returnPath]);
++
++  if (!signIn.isError) return <FocusRealmLoader status="Signing you in…" />;
++  return (
++    <AuthLayout title="Couldn't sign you in">
++      <div className="space-y-5">
++        <Callout tone="warning">{errorMessage(signIn.error)}</Callout>
++        {hubUrl && (
++          <a href={signInUrl(hubUrl)} className={buttonClasses("primary", "md", "h-10 w-full")}>
++            Try again
++          </a>
++        )}
++      </div>
++    </AuthLayout>
++  );
++}
+diff --git a/src/client/pages/settings/SettingsPage.tsx b/src/client/pages/settings/SettingsPage.tsx
+index 8d1e83608ffdd0e31aafef11300be10e591c11e0..c3954de2683a8c53f02f6260f7898cce53e427d0 100644
+--- a/src/client/pages/settings/SettingsPage.tsx
++++ b/src/client/pages/settings/SettingsPage.tsx
+@@ -4,6 +4,8 @@ import { useMutation, useQuery } from "@tanstack/react-query";
+ import { CheckCircle2, Copy, Inbox, Mail, UserPlus, Plus, Trash2, Edit2 } from "lucide-react";
+ import { api, errorMessage } from "../../lib/api";
+ import { useActivity, useInvalidate, useMailbox, useTeam } from "../../lib/queries";
++import { useHubUrl } from "../../lib/hub";
++import { describeLogin } from "@shared/hub";
+ import { copyText, useTitle } from "../../lib/hooks";
+ import { useAuth } from "../../lib/auth";
+ import { formatDateTime, initials, num, timeAgo } from "../../lib/format";
+@@ -1222,8 +1224,32 @@ function InviteDialog({ open, onClose, onInvited }: { open: boolean; onClose: ()
+   );
+ }
+ 
++/** Workspace sign-in opens the account that carries the person's ID. Founders can link an older account to it. */
++function WorkspaceIdDialog({ member, onClose, onSave, saving }: { member: TeamMemberDto; onClose: () => void; onSave: (employeeCode: string) => void; saving: boolean }) {
++  const [code, setCode] = useState(member.employeeCode ?? "");
++  return (
++    <Dialog
++      open
++      onClose={onClose}
++      dismissable={!saving}
++      title={`Workspace ID for ${member.name}`}
++      description="Whoever signs in with this ID opens this account, with its campaigns, contacts and mailboxes. If another account has the ID, it moves here."
++      footer={
++        <>
++          <Button onClick={onClose}>Cancel</Button>
++          <Button variant="primary" onClick={() => onSave(code)} loading={saving} disabled={!code.trim() || code.trim().toUpperCase() === member.employeeCode}>Save</Button>
++        </>
++      }
++    >
++      <TextField label="Workspace ID" value={code} onChange={(e) => setCode(e.target.value)} placeholder="FR-0042" autoCapitalize="characters" data-autofocus />
++    </Dialog>
++  );
++}
++
+ function TeamTab() {
+   const { user, can } = useAuth();
++  const hub = Boolean(useHubUrl().data);
++  const [linking, setLinking] = useState<TeamMemberDto | null>(null);
+   const team = useTeam();
+   const toast = useToast();
+   const invalidate = useInvalidate();
+@@ -1240,6 +1266,7 @@ function TeamTab() {
+       await invalidate("team");
+       toast.success("Team updated");
+       setConfirm(null);
++      setLinking(null);
+     },
+     onError: (err) => toast.error("Couldn't update", errorMessage(err)),
+   });
+@@ -1270,7 +1297,7 @@ function TeamTab() {
+ 
+   const confirmText = confirm && {
+     disable: { title: `Disable ${confirm.member.name}?`, description: "They're signed out and can't sign in. Their history stays.", label: "Disable", body: { status: "DISABLED" } },
+-    enable: { title: `Re-enable ${confirm.member.name}?`, description: "They can sign in again with their password.", label: "Enable", body: { status: "ACTIVE" } },
++    enable: { title: `Re-enable ${confirm.member.name}?`, description: hub ? "They can open Mail Merge from the Workspace again." : "They can sign in again with their password.", label: "Enable", body: { status: "ACTIVE" } },
+     founder: { title: `Make ${confirm.member.name} a founder?`, description: "Founders have full administrative control over all organization settings and mailbox credentials.", label: "Make founder", body: { role: "FOUNDER" } },
+     founder_office: { title: `Assign ${confirm.member.name} to Founder's Office?`, description: "Founder's Office manages operational campaigns, reviews approvals, and coordinates team sending.", label: "Assign to Founder's Office", body: { role: "FOUNDER_OFFICE" } },
+     employee: { title: `Change ${confirm.member.name} to employee?`, description: "They will focus on preparing campaigns and contacts, and sending will require approval.", label: "Change to employee", body: { role: "EMPLOYEE" } },
+@@ -1283,9 +1310,9 @@ function TeamTab() {
+     <div className="space-y-6">
+       <Panel
+         title="Team & Roles"
+-        description="FocusRealm organization members, permissions, and sending approvals."
++        description={hub ? "People appear here the first time they open Mail Merge from the Workspace. Add or remove people in the HR console." : "FocusRealm organization members, permissions, and sending approvals."}
+         flush
+-        actions={manage && <Button variant="primary" size="sm" icon={<UserPlus className="h-4 w-4" />} onClick={() => setInviting(true)}>Invite teammate</Button>}
++        actions={manage && !hub && <Button variant="primary" size="sm" icon={<UserPlus className="h-4 w-4" />} onClick={() => setInviting(true)}>Invite teammate</Button>}
+       >
+         {team.isPending ? (
+           <PageLoader />
+@@ -1304,7 +1331,7 @@ function TeamTab() {
+                       {m.name} {m.id === user?.id && <span className="font-normal text-ink-subtle">(you)</span>}
+                     </p>
+                     <p className="truncate text-xs text-ink-subtle">
+-                      {m.email} · {m.status === "INVITED" ? `invited${m.invitedBy ? ` by ${m.invitedBy}` : ""} ${timeAgo(m.createdAt)}` : m.lastLoginAt ? `last signed in ${timeAgo(m.lastLoginAt)}` : "hasn't signed in"}
++                      {describeLogin(m)} · {m.status === "INVITED" ? `invited${m.invitedBy ? ` by ${m.invitedBy}` : ""} ${timeAgo(m.createdAt)}` : m.lastLoginAt ? `last signed in ${timeAgo(m.lastLoginAt)}` : "hasn't signed in"}
+                     </p>
+                   </div>
+                 </div>
+@@ -1319,13 +1346,14 @@ function TeamTab() {
+                   {(manage || canGrantSend) && m.id !== user?.id && (
+                     <ActionMenu
+                       items={[
+-                        { label: "Make Founder", onSelect: () => setConfirm({ member: m, action: "founder" }), hidden: !isFounder || m.role === "FOUNDER" || m.status === "DISABLED" },
+-                        { label: "Assign to Founder's Office", onSelect: () => setConfirm({ member: m, action: "founder_office" }), hidden: !isFounder || m.role === "FOUNDER_OFFICE" || m.status === "DISABLED" },
+-                        { label: "Change to Employee", onSelect: () => setConfirm({ member: m, action: "employee" }), hidden: !isFounder || m.role === "EMPLOYEE" },
++                        { label: "Make Founder", onSelect: () => setConfirm({ member: m, action: "founder" }), hidden: hub || !isFounder || m.role === "FOUNDER" || m.status === "DISABLED" },
++                        { label: "Assign to Founder's Office", onSelect: () => setConfirm({ member: m, action: "founder_office" }), hidden: (hub && m.role === "FOUNDER") || !isFounder || m.role === "FOUNDER_OFFICE" || m.status === "DISABLED" },
++                        { label: "Change to Employee", onSelect: () => setConfirm({ member: m, action: "employee" }), hidden: (hub && m.role === "FOUNDER") || !isFounder || m.role === "EMPLOYEE" },
+                         { label: "Enable Direct Sending", onSelect: () => setConfirm({ member: m, action: "grant_send" }), hidden: !canGrantSend || m.role !== "EMPLOYEE" || m.canSendWithoutApproval || m.status === "DISABLED" },
+                         { label: "Require Approval to Send", onSelect: () => setConfirm({ member: m, action: "revoke_send" }), hidden: !canGrantSend || m.role !== "EMPLOYEE" || !m.canSendWithoutApproval || m.status === "DISABLED" },
+-                        { label: "Resend invite", onSelect: () => resendInvite.mutate(m), hidden: !manage || m.status !== "INVITED" },
+-                        { label: "Send password reset link", onSelect: () => reset.mutate(m), hidden: !manage || m.status !== "ACTIVE" },
++                        { label: "Resend invite", onSelect: () => resendInvite.mutate(m), hidden: hub || !manage || m.status !== "INVITED" },
++                        { label: "Send password reset link", onSelect: () => reset.mutate(m), hidden: hub || !manage || m.status !== "ACTIVE" },
++                        { label: "Set Workspace ID", onSelect: () => setLinking(m), hidden: !hub || !isFounder },
+                         { label: "Re-enable account", onSelect: () => setConfirm({ member: m, action: "enable" }), hidden: !manage || m.status !== "DISABLED" },
+                         { label: "Disable account", tone: "danger", onSelect: () => setConfirm({ member: m, action: "disable" }), hidden: !manage || m.status !== "ACTIVE" },
+                         { label: "Remove from organization", tone: "danger", onSelect: () => setConfirm({ member: m, action: "remove" }), hidden: !isFounder },
+@@ -1366,6 +1394,7 @@ function TeamTab() {
+ 
+       <InviteDialog open={inviting} onClose={() => setInviting(false)} onInvited={(r) => { setInviting(false); setLink({ title: "Invite created", url: r.inviteUrl, emailed: r.emailed }); }} />
+       {link && <LinkResult {...link} onClose={() => setLink(null)} />}
++      {linking && <WorkspaceIdDialog member={linking} onClose={() => setLinking(null)} saving={update.isPending} onSave={(employeeCode) => update.mutate({ id: linking.id, body: { employeeCode } })} />}
+       {confirm && confirmText && (
+         <ConfirmDialog
+           open
+@@ -1394,17 +1423,18 @@ function TeamTab() {
+ 
+ function ActivityTab() {
+   const [page, setPage] = useState(1);
+-  const activity = useActivity(page);
++  const [signIns, setSignIns] = useState(false);
++  const activity = useActivity(page, true, signIns);
+   if (activity.isPending) return <PageLoader />;
+   if (activity.isError) return <ErrorState error={activity.error} onRetry={() => activity.refetch()} />;
+   return (
+-    <Panel title="Activity" description="Who did what. Sign-ins are left out." flush>
++    <Panel title="Activity" description="Who did what, and when." flush actions={<Checkbox label="Show sign-ins" checked={signIns} onChange={(e) => { setSignIns(e.target.checked); setPage(1); }} />}>
+       {activity.data.data.length ? (
+         <ul className="divide-y divide-line">
+           {activity.data.data.map((a) => (
+             <li key={a.id} className="flex items-start justify-between gap-4 px-5 py-3 text-[13px]">
+               <p>
+-                <span className="font-medium">{a.user?.name ?? "System"}</span> <span className="text-ink-muted">{a.summary}</span>
++                <span className="font-medium">{a.actor?.name ?? a.user?.name ?? "System"}</span>{a.actor && <span className="text-ink-subtle"> ({a.actor.employeeCode})</span>} <span className="text-ink-muted">{a.summary}</span>
+               </p>
+               <span className="shrink-0 whitespace-nowrap text-xs text-ink-subtle" title={formatDateTime(a.createdAt)}>{timeAgo(a.createdAt)}</span>
+             </li>
+@@ -1420,6 +1450,7 @@ function ActivityTab() {
+ 
+ function AccountTab() {
+   const { user, refresh } = useAuth();
++  const hub = Boolean(useHubUrl().data);
+   const toast = useToast();
+ 
+   const [senderName, setSenderName] = useState(user?.senderName ?? user?.name ?? "");
+@@ -1462,7 +1493,7 @@ function AccountTab() {
+         <DescriptionList
+           items={[
+             { label: "Name", value: user?.name },
+-            { label: "Login Email", value: user?.email },
++            { label: hub ? "Login" : "Login Email", value: user && describeLogin(user) },
+             { label: "Role", value: user && ROLE_LABELS[user.role] },
+           ]}
+         />
+@@ -1508,19 +1539,25 @@ function AccountTab() {
+         </div>
+       </Panel>
+ 
+-      <Panel title="Change password">
+-        <div className="space-y-4">
+-          <TextField label="Current password" type="password" autoComplete="current-password" value={form.currentPassword} onChange={(e) => setForm({ ...form, currentPassword: e.target.value })} />
+-          <div className="grid gap-4 sm:grid-cols-2">
+-            <TextField label="New password" type="password" autoComplete="new-password" value={form.newPassword} onChange={(e) => setForm({ ...form, newPassword: e.target.value })} hint={`At least ${PASSWORD_MIN_LENGTH} characters.`} />
+-            <TextField label="Confirm new password" type="password" autoComplete="new-password" value={form.confirm} onChange={(e) => setForm({ ...form, confirm: e.target.value })} />
+-          </div>
+-          {error && <Callout tone="danger">{error}</Callout>}
+-          <div className="flex justify-end">
+-            <Button variant="primary" onClick={submit} loading={change.isPending} disabled={!form.currentPassword || !form.newPassword}>Change password</Button>
++      {hub ? (
++        <Panel title="Password">
++          <p className="text-[13px] text-ink-muted">You sign in with your Workspace ID and password. Change your password in the Workspace.</p>
++        </Panel>
++      ) : (
++        <Panel title="Change password">
++          <div className="space-y-4">
++            <TextField label="Current password" type="password" autoComplete="current-password" value={form.currentPassword} onChange={(e) => setForm({ ...form, currentPassword: e.target.value })} />
++            <div className="grid gap-4 sm:grid-cols-2">
++              <TextField label="New password" type="password" autoComplete="new-password" value={form.newPassword} onChange={(e) => setForm({ ...form, newPassword: e.target.value })} hint={`At least ${PASSWORD_MIN_LENGTH} characters.`} />
++              <TextField label="Confirm new password" type="password" autoComplete="new-password" value={form.confirm} onChange={(e) => setForm({ ...form, confirm: e.target.value })} />
++            </div>
++            {error && <Callout tone="danger">{error}</Callout>}
++            <div className="flex justify-end">
++              <Button variant="primary" onClick={submit} loading={change.isPending} disabled={!form.currentPassword || !form.newPassword}>Change password</Button>
++            </div>
+           </div>
+-        </div>
+-      </Panel>
++        </Panel>
++      )}
+     </div>
+   );
+ }
+diff --git a/src/client/vite-env.d.ts b/src/client/vite-env.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..11f02fe2a0061d6e6e1f271b21da95423b448b32
+--- /dev/null
++++ b/src/client/vite-env.d.ts
+@@ -0,0 +1 @@
++/// <reference types="vite/client" />
+diff --git a/src/server/config.ts b/src/server/config.ts
+index ba39688b9e17b53bd14b23dec6accebafd5de779..b412375e460f3af12a69684c7f26e009f0abd790 100644
+--- a/src/server/config.ts
++++ b/src/server/config.ts
+@@ -1,5 +1,6 @@
+ // Server configuration — validated once at startup. See .env.example for every variable.
+ import { z } from "zod";
++import { normalizeBasePath } from "../shared/hub.js";
+ 
+ // z.coerce.boolean() treats any non-empty string (including "false") as true
+ const envBoolean = z
+@@ -70,6 +71,17 @@ const EnvSchema = z.object({
+   // Vercel Cron sends it as "Authorization: Bearer <CRON_SECRET>". Generate with: openssl rand -hex 32
+   CRON_SECRET: optionalString,
+ 
++  // A host that only gives the app CPU while a request is open, but without Vercel's time limit (Google
++  // Cloud Run). Sending runs in cycles there too, started by /api/internal/tick.
++  ON_DEMAND_HOST: envBoolean.default("false"),
++
++  // The Focus Realm website: with both set, people sign in with their Workspace ID and password, and
++  // this app's own passwords and invites are off. See docs/AUTH.md.
++  FOCUS_REALM_HUB_SECRET: optionalString.pipe(z.string().min(32, "FOCUS_REALM_HUB_SECRET must be at least 32 characters").optional()),
++  FOCUS_REALM_HUB_URL: optionalString.pipe(z.string().url().transform((v) => v.replace(/\/+$/, "")).optional()),
++  // Where the client is served from, e.g. /mail/ (also set when building it)
++  VITE_BASE_PATH: optionalString.transform(normalizeBasePath),
++
+   // Optional: Google Gemini drafts templates from a brief. Only the brief, an optional example email and
+   // merge-field names are sent — never contact data. Get a key at https://aistudio.google.com/apikey
+   GEMINI_API_KEY: optionalString,
+@@ -93,8 +105,11 @@ function loadEnv(): Env {
+ 
+ export const env = loadEnv();
+ 
+-/** Running as Vercel functions: no long-lived worker; sending happens in bounded bursts */
+-export const isServerless = Boolean(process.env.VERCEL);
++/** No long-lived worker (Vercel functions, or an on-demand host): sending happens in bounded cycles */
++export const isServerless = Boolean(process.env.VERCEL) || env.ON_DEMAND_HOST;
++
++/** The Workspace address if people sign in there, otherwise null */
++export const hubUrl = (env.FOCUS_REALM_HUB_SECRET && env.FOCUS_REALM_HUB_URL) || null;
+ 
+ export const smtpConfigured =Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS && env.SMTP_FROM_EMAIL);
+ export const imapConfigured = Boolean(env.IMAP_HOST && env.IMAP_USER && env.IMAP_PASS);
+diff --git a/src/server/index.ts b/src/server/index.ts
+index 612b6c5017350410c36e0a6eca290b0c40cf667d..c40ab2303791edffbe10e3a6915f981a5385eb43 100644
+--- a/src/server/index.ts
++++ b/src/server/index.ts
+@@ -1,6 +1,6 @@
+ // FocusRealm Mail Merge — server entry: HTTP + sending worker + inbox monitor
+ import "dotenv/config";
+-import { env, liveSendingBlocker, smtpConfigured } from "./config.js";
++import { env, isServerless, liveSendingBlocker, smtpConfigured } from "./config.js";
+ import { createApp } from "./app.js";
+ import prisma from "./db.js";
+ import {
+@@ -11,6 +11,7 @@ import {
+ } from "./services/send-worker.js";
+ import { InboxMonitor } from "./services/inbox-monitor.js";
+ import { closeTransport } from "./services/mailer.js";
++import { stopSenderCycle } from "./services/background.js";
+ 
+ export const worker = new SendWorker();
+ export function wakeWorker() {
+@@ -37,14 +38,18 @@ async function main() {
+     throw err;
+   });
+ 
+-  worker.start();
+-  inbox.start();
++  // On an on-demand host, /api/internal/tick and people's own actions start sending cycles instead
++  if (!isServerless) {
++    worker.start();
++    inbox.start();
++  }
+ 
+   const shutdown = async (signal: string) => {
+     console.log(`${signal} received, shutting down…`);
+     const force = setTimeout(() => process.exit(1), 15_000);
+     inbox.stop();
+-    await worker.stop(); // lets an in-flight send finish and be recorded
++    // Lets an in-flight send finish and be recorded
++    await Promise.all([worker.stop(), stopSenderCycle()]);
+     closeTransport();
+     server.close();
+     await prisma.$disconnect();
+diff --git a/src/server/lib/activity.ts b/src/server/lib/activity.ts
+index 289e8c7e04edbf2cb49a77e3e7825229563da32c..55ee1bd54b8fac4509153cc239c9117b49e70ab9 100644
+--- a/src/server/lib/activity.ts
++++ b/src/server/lib/activity.ts
+@@ -7,9 +7,13 @@ const plural = (n: unknown, word: string) => `${s(n)} ${word}${Number(n) === 1 ?
+ const SUMMARIES: Record<string, (m: Meta) => string> = {
+   "auth.login": () => "signed in",
+   "auth.change_password": () => "changed their password",
++  "auth.logout": () => "signed out",
++  "hub.user_created": (m) => `joined from the Workspace as ${s(m.role).toLowerCase()}`,
++  "hub.account_linked": (m) => `linked their existing account (${s(m.email)}) to their Workspace ID`,
++  "hub.role_synced": (m) => `changed role with the Workspace: ${s(m.from).toLowerCase()} to ${s(m.to).toLowerCase()}`,
+   "team.invite": (m) => `invited ${s(m.email)} as ${s(m.role).toLowerCase()}`,
+   "team.accept_invite": () => "accepted their invite and joined the team",
+-  "team.update": (m) => `updated ${s(m.email)}${m.role ? ` (role: ${s(m.role).toLowerCase()})` : ""}${m.status ? ` (status: ${s(m.status).toLowerCase()})` : ""}`,
++  "team.update": (m) => `updated ${s(m.email)}${m.role ? ` (role: ${s(m.role).toLowerCase()})` : ""}${m.status ? ` (status: ${s(m.status).toLowerCase()})` : ""}${m.employeeCode ? ` (Workspace ID: ${s(m.employeeCode)})` : ""}`,
+   "team.reset_link": (m) => `created a password reset link for ${s(m.email)}`,
+   "contacts.import": (m) => `imported ${s(m.file)}${m.list ? ` into ${s(m.list)}` : ""}: ${s(m.created)} new, ${s(m.updated)} updated, ${s(m.skipped)} skipped`,
+   "contacts.delete": (m) => `deleted ${plural(m.count, "contact")}`,
+diff --git a/src/server/lib/audit.ts b/src/server/lib/audit.ts
+index b57fa9ee6a62471cc51b74651c77b63a356263da..8f62ec64d4ed0ba404cada770e7005f93a9e9eb4 100644
+--- a/src/server/lib/audit.ts
++++ b/src/server/lib/audit.ts
+@@ -13,12 +13,15 @@ export interface AuditEntry {
+ }
+ 
+ export async function audit(req: Request | null, entry: AuditEntry, db: Db = prisma): Promise<void> {
++  // Kept with the entry itself, so it still says who did it after their account is renamed or removed
++  const user = req?.user;
++  const actor = user?.employeeCode ? { actor: { employeeCode: user.employeeCode, name: user.name } } : {};
+   await db.auditLog.create({
+     data: {
+       action: entry.action,
+       entityType: entry.entityType,
+       entityId: entry.entityId,
+-      metadata: (entry.metadata ?? {}) as Prisma.InputJsonValue,
++      metadata: { ...entry.metadata, ...actor } as Prisma.InputJsonValue,
+       userId: req?.user?.id,
+       ipAddress: req?.ip,
+       userAgent: req?.get?.("user-agent")?.slice(0, 300) ?? null,
+diff --git a/src/server/middleware/session.ts b/src/server/middleware/session.ts
+index 65f45083f3f300e79ef8ab5eab7c9afb6022bcab..b9e18ff19f719630495e9035af3c09bb41d3af2b 100644
+--- a/src/server/middleware/session.ts
++++ b/src/server/middleware/session.ts
+@@ -3,8 +3,8 @@
+ // requireAuth / requirePermission: route guards. See docs/AUTH.md.
+ import { Request, Response, NextFunction } from "express";
+ import { AppError } from "./error-handler.js";
+-import { env } from "../config.js";
+-import { canAct, Permission, SessionUser, SESSION_COOKIE_NAME } from "../../shared/auth.js";
++import { env, hubUrl } from "../config.js";
++import { canAct, HUB_SESSION_COOKIE_NAME, Permission, SessionUser, SESSION_COOKIE_NAME } from "../../shared/auth.js";
+ import { getSessionUser } from "../services/auth-service.js";
+ 
+ declare global {
+@@ -16,28 +16,33 @@ declare global {
+   }
+ }
+ 
++// On the Focus Realm website this app shares its address with the Workspace, which has its own cookie
++const cookie = hubUrl
++  ? { name: HUB_SESSION_COOKIE_NAME, path: env.VITE_BASE_PATH.replace(/(.)\/$/, "$1") }
++  : { name: SESSION_COOKIE_NAME, path: "/" };
++
+ export function readSessionToken(req: Request): string | undefined {
+   const header = req.headers.cookie;
+   if (!header) return undefined;
+   for (const part of header.split(";")) {
+     const [name, ...rest] = part.trim().split("=");
+-    if (name === SESSION_COOKIE_NAME) return decodeURIComponent(rest.join("="));
++    if (name === cookie.name) return decodeURIComponent(rest.join("="));
+   }
+   return undefined;
+ }
+ 
+ export function setSessionCookie(res: Response, token: string, expiresAt: Date) {
+-  res.cookie(SESSION_COOKIE_NAME, token, {
++  res.cookie(cookie.name, token, {
+     httpOnly: true,
+     sameSite: "lax",
+     secure: env.NODE_ENV === "production",
+-    path: "/",
++    path: cookie.path,
+     expires: expiresAt,
+   });
+ }
+ 
+ export function clearSessionCookie(res: Response) {
+-  res.clearCookie(SESSION_COOKIE_NAME, { path: "/" });
++  res.clearCookie(cookie.name, { path: cookie.path });
+ }
+ 
+ export async function loadSession(req: Request, _res: Response, next: NextFunction) {
+diff --git a/src/server/routes/auth.ts b/src/server/routes/auth.ts
+index 51a5ec69a216fafd7cb4850fa4285140d7d3c113..480b5a02082a53a428d1533b78c33d09861d7863 100644
+--- a/src/server/routes/auth.ts
++++ b/src/server/routes/auth.ts
+@@ -1,5 +1,5 @@
+ // Auth (sign-in, invites, password) and team management
+-import { Router, type Request, type Response } from "express";
++import { Router, type Request, type RequestHandler, type Response } from "express";
+ import { z } from "zod";
+ import prisma from "../db.js";
+ import { asyncHandler, AppError } from "../middleware/error-handler.js";
+@@ -19,12 +19,15 @@ import {
+   verifyPassword,
+ } from "../services/auth-service.js";
+ import { createResetLink, inviteUser, removeUser, updateUser } from "../services/team-service.js";
++import { consumeHubTicket, HubTicketError, signInFromHub, verifyHubTicket } from "../services/hub-service.js";
++import { env, hubUrl } from "../config.js";
+ import { audit } from "../lib/audit.js";
+ import { ok } from "../lib/http.js";
+ import { IdSchema } from "../../shared/types.js";
+ import {
+   AcceptInviteSchema,
+   ChangePasswordSchema,
++  HUB_SESSION_TTL_HOURS,
+   InviteUserSchema,
+   LoginSchema,
+   ResetPasswordSchema,
+@@ -32,16 +35,60 @@ import {
+   canAct,
+   type TeamMemberDto,
+ } from "../../shared/auth.js";
++import type { AuthModeDto } from "../../shared/hub.js";
+ 
+ // Mounted at /api/auth — reachable without a session
+ export const authRouter = Router();
+ 
+-async function startSession(req: Request, res: Response, userId: string) {
+-  const session = await createSession(userId, { ipAddress: req.ip, userAgent: req.get("user-agent") });
++async function startSession(req: Request, res: Response, userId: string, ttlMs?: number) {
++  const session = await createSession(userId, { ipAddress: req.ip, userAgent: req.get("user-agent") }, ttlMs);
+   await prisma.user.update({ where: { id: userId }, data: { lastLoginAt: new Date() } });
+   setSessionCookie(res, session.token, session.expiresAt);
+ }
+ 
++// ----------------------------------------------------------------------------
++// Focus Realm website: the Workspace checks the ID and password. See docs/AUTH.md.
++// ----------------------------------------------------------------------------
++
++/** This app's own passwords and invites are off when people sign in through the Workspace */
++const ownLoginsOnly: RequestHandler = (_req, _res, next) =>
++  next(hubUrl ? AppError.forbidden("WORKSPACE_SIGN_IN", "Mail Merge uses your Workspace ID and password. Sign in and manage people in the Workspace.") : undefined);
++authRouter.use(["/login", "/invite", "/accept-invite", "/reset-password", "/password"], ownLoginsOnly);
++
++authRouter.get("/mode", (_req, res) => ok<AuthModeDto>(res, { hubUrl }));
++
++/** Swaps the ticket the Workspace sent the person with for a session here */
++authRouter.post(
++  "/hub",
++  asyncHandler(async (req, res) => {
++    if (!hubUrl) throw AppError.notFound("NOT_CONFIGURED", "Signing in through the Workspace isn't set up on this server.");
++    const { ticket } = z.object({ ticket: z.string().max(4096) }).parse(req.body);
++    let payload;
++    try {
++      payload = verifyHubTicket(ticket, env.FOCUS_REALM_HUB_SECRET!);
++      if (!(await consumeHubTicket(ticket, payload.exp))) {
++        // The page was reloaded: this browser is already signed in as that person
++        if (req.user?.employeeCode === payload.sub) return ok(res, req.user);
++        throw new HubTicketError("reused");
++      }
++    } catch (err) {
++      if (!(err instanceof HubTicketError)) throw err;
++      throw new AppError("TICKET_INVALID", "This sign-in link has expired or was already used. Open Mail Merge from the Workspace again.", 401, { reason: err.problem });
++    }
++
++    const { user, outcome, roleChange } = await signInFromHub(payload);
++    if (roleChange) await revokeAllSessions(user.id);
++    await startSession(req, res, user.id, HUB_SESSION_TTL_HOURS * 60 * 60 * 1000);
++    req.user = toSessionUser(user);
++    const log = (action: string, metadata?: Record<string, unknown>) => audit(req, { action, entityType: "User", entityId: user.id, metadata });
++    if (outcome === "created") await log("hub.user_created", { role: user.role });
++    if (outcome === "linked") await log("hub.account_linked", { email: user.email });
++    if (roleChange) await log("hub.role_synced", roleChange);
++    await log("auth.login");
++    ok(res, req.user);
++  })
++);
++
+ authRouter.post(
+   "/login",
+   asyncHandler(async (req, res) => {
+@@ -74,6 +121,7 @@ authRouter.post(
+     const token = readSessionToken(req);
+     if (token) await revokeSession(token);
+     clearSessionCookie(res);
++    if (req.user) await audit(req, { action: "auth.logout", entityType: "User", entityId: req.user.id }).catch(() => undefined);
+     ok(res, null);
+   })
+ );
+@@ -193,6 +241,7 @@ usersRouter.get(
+ usersRouter.post(
+   "/invite",
+   requirePermission("users.manage"),
++  ownLoginsOnly,
+   asyncHandler(async (req, res) => {
+     const input = InviteUserSchema.parse(req.body);
+     const result = await inviteUser(req, input);
+@@ -208,7 +257,7 @@ usersRouter.patch(
+     const targetUser = await prisma.user.findUnique({ where: { id } });
+     if (!targetUser) throw AppError.notFound("USER_NOT_FOUND", "That person isn't on the team.");
+ 
+-    const isRoleOrStatusChange = input.role !== undefined || input.status !== undefined || input.name !== undefined;
++    const isRoleOrStatusChange = input.role !== undefined || input.status !== undefined || input.name !== undefined || input.employeeCode !== undefined;
+     const isSendPermissionChange = input.canSendWithoutApproval !== undefined;
+ 
+     // Modifying role, status, or identity requires users.manage (Founder only)
+@@ -216,6 +265,10 @@ usersRouter.patch(
+       throw AppError.forbidden("PERMISSION_DENIED", "Only founders can change member roles, statuses, or account details.");
+     }
+ 
++    if (hubUrl && input.role && input.role !== targetUser.role && [input.role, targetUser.role].includes("FOUNDER")) {
++      throw AppError.badRequest("WORKSPACE_ROLE", "Founders are set in the Workspace, and change here the next time they sign in.");
++    }
++
+     // Granting or revoking send permissions requires users.grant_send (Founder or Founder Office)
+     if (isSendPermissionChange && !canAct(req.user!, "users.grant_send")) {
+       throw AppError.forbidden("PERMISSION_DENIED", "You don't have permission to modify sending rights.");
+@@ -236,6 +289,7 @@ usersRouter.patch(
+ usersRouter.post(
+   "/:id/reset-link",
+   requirePermission("users.manage"),
++  ownLoginsOnly,
+   asyncHandler(async (req, res) => {
+     const id = IdSchema.parse(req.params.id);
+     const { sendEmail } = z.object({ sendEmail: z.boolean().default(false) }).parse(req.body ?? {});
+diff --git a/src/server/routes/internal.ts b/src/server/routes/internal.ts
+index 0169ea49f467bdb5629413c5adfdf110eed428e6..5b711f3947d6bf1271d4a225cda76aeec757825c 100644
+--- a/src/server/routes/internal.ts
++++ b/src/server/routes/internal.ts
+@@ -7,6 +7,7 @@ import { Router, type Request } from "express";
+ import { env, isServerless } from "../config.js";
+ import { AppError, asyncHandler } from "../middleware/error-handler.js";
+ import { runSenderCycle, wakeServerlessSender } from "../services/background.js";
++import { anyInboxDue } from "../services/inbox-monitor.js";
+ import { hasEligiblePendingWork } from "../services/send-worker.js";
+ 
+ export const internalRouter = Router();
+@@ -38,7 +39,8 @@ internalRouter.all(
+       });
+     }
+     const startedAt = Date.now();
+-    if (!(await hasEligiblePendingWork())) {
++    // An on-demand host also looks for replies and bounces while nothing is being sent
++    if (!(await hasEligiblePendingWork()) && !(env.ON_DEMAND_HOST && (await anyInboxDue()))) {
+       return res.json({
+         success: true,
+         data: {
+diff --git a/src/server/routes/overview.ts b/src/server/routes/overview.ts
+index 2f3cace508feb0faf64df5c2815839459261147e..3e016374b707a6348f24424458d4bf08fb96d6a7 100644
+--- a/src/server/routes/overview.ts
++++ b/src/server/routes/overview.ts
+@@ -551,7 +551,8 @@ activityRouter.get(
+   asyncHandler(async (req, res) => {
+     const { page, pageSize } = PaginationQuerySchema.parse(req.query);
+     const user = req.user!;
+-    let where: import("@prisma/client").Prisma.AuditLogWhereInput = { action: { not: "auth.login" } };
++    const signIns = req.query.signIns === "true" ? {} : { action: { notIn: ["auth.login", "auth.logout"] } };
++    let where: import("@prisma/client").Prisma.AuditLogWhereInput = signIns;
+ 
+     if (user.role === "EMPLOYEE") {
+       const myCampaigns = await prisma.campaign.findMany({
+@@ -563,7 +564,7 @@ activityRouter.get(
+       const myCampaignIds = myCampaigns.map((c) => c.id);
+ 
+       where = {
+-        action: { not: "auth.login" },
++        ...signIns,
+         OR: [
+           { userId: user.id },
+           ...(myCampaignIds.length ? [{ entityType: "Campaign", entityId: { in: myCampaignIds } }] : []),
+@@ -582,6 +583,7 @@ activityRouter.get(
+       entityType: r.entityType,
+       entityId: r.entityId,
+       user: r.user,
++      actor: (r.metadata as { actor?: ActivityDto["actor"] } | null)?.actor ?? null,
+       createdAt: r.createdAt.toISOString(),
+     }));
+     okPage(res, data, page, pageSize, total);
+diff --git a/src/server/services/auth-service.ts b/src/server/services/auth-service.ts
+index d10a96bea8a9bc331e24ca72206c3e45dd428a4a..71b223e0af16158bca6b2e65d39c16f9e0ed3236 100644
+--- a/src/server/services/auth-service.ts
++++ b/src/server/services/auth-service.ts
+@@ -63,16 +63,17 @@ export function clearSessionCache(): void {
+   sessionCache.clear();
+ }
+ 
+-function hashToken(token: string): string {
++export function hashToken(token: string): string {
+   return crypto.createHash("sha256").update(token).digest("hex");
+ }
+ 
+ export async function createSession(
+   userId: string,
+-  meta: { ipAddress?: string; userAgent?: string }
++  meta: { ipAddress?: string; userAgent?: string },
++  ttlMs = SESSION_TTL_MS
+ ): Promise<{ token: string; expiresAt: Date }> {
+   const token = crypto.randomBytes(32).toString("base64url");
+-  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
++  const expiresAt = new Date(Date.now() + ttlMs);
+   await prisma.session.create({
+     data: { tokenHash: hashToken(token), userId, expiresAt, ipAddress: meta.ipAddress, userAgent: meta.userAgent },
+   });
+@@ -163,6 +164,7 @@ export async function consumeAuthToken(id: string): Promise<boolean> {
+ export function toSessionUser(user: {
+   id: string;
+   email: string;
++  employeeCode?: string | null;
+   name: string;
+   role: SessionUser["role"];
+   status: SessionUser["status"];
+@@ -173,6 +175,7 @@ export function toSessionUser(user: {
+   return {
+     id: user.id,
+     email: user.email,
++    employeeCode: user.employeeCode ?? null,
+     name: user.name,
+     role: user.role,
+     status: user.status,
+diff --git a/src/server/services/background-stop.test.ts b/src/server/services/background-stop.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac295d11ec06cecfb73959c472568459c0fe172d
+--- /dev/null
++++ b/src/server/services/background-stop.test.ts
+@@ -0,0 +1,38 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import * as sendWorker from "./send-worker.js";
++import * as inboxMonitor from "./inbox-monitor.js";
++import * as sequenceService from "./sequence-service.js";
++import { runSenderCycle, stopSenderCycle } from "./background.js";
++
++describe("stopSenderCycle — the server is shutting down", () => {
++  beforeEach(() => {
++    vi.restoreAllMocks();
++    vi.spyOn(sendWorker, "recoverInterruptedSends").mockResolvedValue(0);
++    vi.spyOn(inboxMonitor, "anyInboxDue").mockResolvedValue(false);
++    vi.spyOn(sequenceService, "recoverUnscheduledFollowUps").mockResolvedValue({ scanned: 0, recovered: 0, failed: 0, errors: [] });
++    vi.spyOn(sendWorker, "acquireLease").mockResolvedValue("owner");
++  });
++
++  it("finishes the message being sent, takes no other, and frees the lease", async () => {
++    const release = vi.spyOn(sendWorker, "releaseLease").mockResolvedValue(undefined);
++    let finishSending!: () => void;
++    const step = vi.spyOn(sendWorker.SendWorker.prototype as unknown as { step: () => Promise<unknown> }, "step").mockImplementation(
++      () => new Promise((resolve) => (finishSending = () => resolve({ outcome: "worked", actuallySent: true, mailboxes: [] })))
++    );
++    const cycle = runSenderCycle(60_000);
++    await vi.waitFor(() => expect(step).toHaveBeenCalledTimes(1));
++
++    const stopped = stopSenderCycle();
++    expect(release).not.toHaveBeenCalled();
++    finishSending();
++    await stopped;
++
++    expect(await cycle).toMatchObject({ ran: true, totalSent: 1 });
++    expect(step).toHaveBeenCalledTimes(1);
++    expect(release).toHaveBeenCalledWith("sender", "owner");
++
++    // A cycle that starts while the server is stopping sends nothing
++    await runSenderCycle(60_000);
++    expect(step).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/src/server/services/background.ts b/src/server/services/background.ts
+index def4077333276db51726a06a0907701f5e7e11aa..06dfc027da0bef930f46b2bcfd501a6475cdb1de 100644
+--- a/src/server/services/background.ts
++++ b/src/server/services/background.ts
+@@ -8,7 +8,7 @@
+ // remaining queued work automatically.
+ // Self-hosted servers don't use this: they run SendWorker.start() and InboxMonitor continuously.
+ import { waitUntil } from "@vercel/functions";
+-import { isServerless } from "../config.js";
++import { env, isServerless } from "../config.js";
+ import {
+   acquireLease,
+   recoverInterruptedSends,
+@@ -19,8 +19,9 @@ import {
+ import { anyInboxDue, checkAllInboxes } from "./inbox-monitor.js";
+ import { recoverUnscheduledFollowUps } from "./sequence-service.js";
+ 
+-// Must stay safely below the function's maxDuration (vercel.json: 300s) with room for SMTP handoff & cleanup
+-export const EXECUTION_BUDGET_MS = 240_000;
++// On Vercel this must stay safely below the function's maxDuration (vercel.json: 300s) with room for SMTP
++// handoff & cleanup. An on-demand host has no such limit.
++export const EXECUTION_BUDGET_MS = env.ON_DEMAND_HOST ? 15 * 60_000 : 240_000;
+ const LEASE_MS = EXECUTION_BUDGET_MS + 90_000;
+ // Older than any function can live: safe to mark interrupted CLAIMS as UNKNOWN
+ const STALE_CLAIM_MS = 15 * 60_000;
+@@ -37,7 +38,23 @@ export interface SenderCycleResult {
+   mailboxes: MailboxCycleStats[];
+ }
+ 
++const cycles = new Map<SendWorker, Promise<unknown>>();
++let stopping = false;
++
++/** Before the server stops: lets the message being sent finish, and frees the lease for the next server */
++export async function stopSenderCycle() {
++  stopping = true;
++  await Promise.allSettled([...cycles].flatMap(([worker, done]) => [worker.stop(), done]));
++}
++
+ export async function runSenderCycle(budgetMs = EXECUTION_BUDGET_MS): Promise<SenderCycleResult> {
++  const worker = new SendWorker();
++  const done = runCycle(worker, budgetMs);
++  cycles.set(worker, done);
++  return done.finally(() => cycles.delete(worker));
++}
++
++async function runCycle(worker: SendWorker, budgetMs: number): Promise<SenderCycleResult> {
+   const startedAt = Date.now();
+   await recoverInterruptedSends(STALE_CLAIM_MS, STALE_CLAIM_MS);
+ 
+@@ -84,7 +101,7 @@ export async function runSenderCycle(budgetMs = EXECUTION_BUDGET_MS): Promise<Se
+       inboxChecked = true;
+     }
+ 
+-    const result = await new SendWorker().runFor(budgetMs);
++    const result = await worker.runFor(stopping ? 0 : budgetMs);
+     return {
+       ran: true,
+       stoppedBecause: result.stoppedBecause,
+diff --git a/src/server/services/hub-service.ts b/src/server/services/hub-service.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e5f487e1a2feccbb899e5d9a2238bd998ef9cb5
+--- /dev/null
++++ b/src/server/services/hub-service.ts
+@@ -0,0 +1,151 @@
++// Sign-in through the Focus Realm Workspace. The Workspace checks the person's ID and password, then
++// sends them to /mail/sso with a signed ticket. This checks the ticket and finds or creates their
++// account here. See docs/AUTH.md.
++import crypto from "crypto";
++import { Prisma, type User } from "@prisma/client";
++import { z } from "zod";
++import prisma from "../db.js";
++import { AppError } from "../middleware/error-handler.js";
++import { MIN_ACTIVE_FOUNDERS, type UserRole } from "../../shared/auth.js";
++import { placeholderEmail } from "../../shared/hub.js";
++import { hashToken } from "./auth-service.js";
++import { activeFounderCount } from "./team-service.js";
++
++// ----------------------------------------------------------------------------
++// Tickets: base64url(JSON payload) + "." + base64url(HMAC-SHA256(secret, <that first part>)).
++// Same format as the Workspace's src/lib/hub/ticket.ts.
++// ----------------------------------------------------------------------------
++
++const MAX_LIFETIME_SECONDS = 120;
++const CLOCK_SKEW_SECONDS = 30;
++
++const PayloadSchema = z.object({
++  v: z.literal(1),
++  app: z.string(),
++  /** Workspace ID, e.g. FR-0042 */
++  sub: z.string().trim().toUpperCase().regex(/^[A-Z0-9][A-Z0-9-]{1,31}$/),
++  name: z.string().trim().min(1).max(100),
++  role: z.string().max(40),
++  email: z.string().trim().toLowerCase().email().max(254).optional().catch(undefined),
++  /** The Workspace says nobody else there uses this email, so it identifies the person */
++  ownEmail: z.boolean().optional().catch(undefined),
++  iat: z.number().int(),
++  exp: z.number().int(),
++});
++export type HubTicketPayload = z.infer<typeof PayloadSchema>;
++
++export type HubTicketProblem = "malformed" | "bad_signature" | "wrong_app" | "expired" | "not_yet_valid" | "too_long_lived" | "reused";
++
++export class HubTicketError extends Error {
++  constructor(public problem: HubTicketProblem) {
++    super(`Sign-in ticket rejected: ${problem}`);
++    this.name = "HubTicketError";
++  }
++}
++
++const signature = (secret: string, body: string) => crypto.createHmac("sha256", secret).update(body).digest("base64url");
++
++/** Signs a ticket the way the Workspace does (for tests) */
++export function signHubTicket(secret: string, payload: Record<string, unknown>): string {
++  const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
++  return `${body}.${signature(secret, body)}`;
++}
++
++/** Checks signature, app and timing. Reuse is checked by consumeHubTicket. */
++export function verifyHubTicket(ticket: string, secret: string, now = Math.floor(Date.now() / 1000)): HubTicketPayload {
++  const [body, sig, ...extra] = ticket.split(".");
++  if (!body || !sig || extra.length) throw new HubTicketError("malformed");
++  const expected = Buffer.from(signature(secret, body));
++  const given = Buffer.from(sig);
++  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) throw new HubTicketError("bad_signature");
++
++  let json: unknown;
++  try {
++    json = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
++  } catch {
++    throw new HubTicketError("malformed");
++  }
++  const parsed = PayloadSchema.safeParse(json);
++  if (!parsed.success) throw new HubTicketError("malformed");
++  const payload = parsed.data;
++  if (payload.app !== "mail") throw new HubTicketError("wrong_app");
++  if (payload.exp <= now) throw new HubTicketError("expired");
++  if (payload.iat > now + CLOCK_SKEW_SECONDS) throw new HubTicketError("not_yet_valid");
++  if (payload.exp - payload.iat > MAX_LIFETIME_SECONDS) throw new HubTicketError("too_long_lived");
++  return payload;
++}
++
++const isUniqueViolation = (err: unknown) => err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";
++
++/** Marks a ticket used; false if it already was */
++export async function consumeHubTicket(ticket: string, exp: number): Promise<boolean> {
++  await prisma.usedHubTicket.deleteMany({ where: { expiresAt: { lt: new Date() } } });
++  try {
++    await prisma.usedHubTicket.create({ data: { tokenHash: hashToken(ticket), expiresAt: new Date(exp * 1000) } });
++    return true;
++  } catch (err) {
++    if (isUniqueViolation(err)) return false;
++    throw err;
++  }
++}
++
++// ----------------------------------------------------------------------------
++// Accounts
++// ----------------------------------------------------------------------------
++
++export interface HubSignInResult {
++  user: User;
++  /** created: first time here. linked: an account with their email existed and now carries their Workspace ID */
++  outcome: "created" | "linked" | "known";
++  roleChange: { from: UserRole; to: UserRole } | null;
++}
++
++/** Founders are founders in both places. Everyone else keeps the role founders gave them here. */
++async function roleFor(existing: User, founderInWorkspace: boolean): Promise<UserRole> {
++  if (founderInWorkspace) return "FOUNDER";
++  if (existing.role !== "FOUNDER") return existing.role;
++  // Never leave the team without a founder
++  return (await activeFounderCount(existing.id)) < MIN_ACTIVE_FOUNDERS ? "FOUNDER" : "EMPLOYEE";
++}
++
++/**
++ * The account for a ticket: by Workspace ID; otherwise the account made with the person's own email
++ * before Workspace sign-in, so their campaigns and history stay theirs; otherwise a new one.
++ */
++export async function signInFromHub(payload: HubTicketPayload, retry = true): Promise<HubSignInResult> {
++  const employeeCode = payload.sub;
++  const founder = payload.role.trim().toUpperCase() === "FOUNDER";
++
++  let existing = await prisma.user.findUnique({ where: { employeeCode } });
++  let outcome: HubSignInResult["outcome"] = "known";
++  const sameEmail = payload.email ? await prisma.user.findUnique({ where: { email: payload.email } }) : null;
++  // A founder's account is only handed to a founder
++  if (!existing && sameEmail && !sameEmail.employeeCode && payload.ownEmail && (founder || sameEmail.role !== "FOUNDER")) {
++    existing = sameEmail;
++    outcome = "linked";
++  }
++
++  try {
++    if (!existing) {
++      const email = payload.email && !sameEmail ? payload.email : placeholderEmail(employeeCode);
++      const user = await prisma.user.create({
++        data: { employeeCode, email, name: payload.name, role: founder ? "FOUNDER" : "EMPLOYEE", status: "ACTIVE" },
++      });
++      return { user, outcome: "created", roleChange: null };
++    }
++    if (existing.status === "DISABLED") {
++      throw AppError.forbidden("ACCESS_DISABLED", "Your Mail Merge access was switched off. Ask a founder.");
++    }
++    const role = await roleFor(existing, founder);
++    // Not the name: it is also the sender name on their campaigns
++    const user = await prisma.user.update({
++      where: { id: existing.id },
++      data: { employeeCode, role, status: "ACTIVE" },
++    });
++    return { user, outcome, roleChange: role === existing.role ? null : { from: existing.role, to: role } };
++  } catch (err) {
++    // Two first sign-ins at once: the other one just made the account
++    if (retry && isUniqueViolation(err)) return signInFromHub(payload, false);
++    throw err;
++  }
++}
+diff --git a/src/server/services/hub-sso.int.test.ts b/src/server/services/hub-sso.int.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4151f031d3a4d520d81d6176586683f58cf70a42
+--- /dev/null
++++ b/src/server/services/hub-sso.int.test.ts
+@@ -0,0 +1,248 @@
++// Signing in through the Focus Realm Workspace, end to end over HTTP against the test database.
++import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
++import type { Server } from "http";
++import type { AddressInfo } from "net";
++
++// Read from the environment when config loads, so set before importing the app
++const SECRET = "integration-hub-secret-".padEnd(64, "h");
++const HUB = "https://hub.focusrealm.test";
++const HUB_ENV = { FOCUS_REALM_HUB_SECRET: SECRET, FOCUS_REALM_HUB_URL: HUB, VITE_BASE_PATH: "/mail/" } as const;
++const previousEnv = Object.fromEntries(Object.keys(HUB_ENV).map((k) => [k, process.env[k]]));
++Object.assign(process.env, HUB_ENV);
++
++let prisma: typeof import("../db.js").default;
++let sign: typeof import("./hub-service.js").signHubTicket;
++let server: Server;
++let base: string;
++
++beforeAll(async () => {
++  prisma = (await import("../db.js")).default;
++  sign = (await import("./hub-service.js")).signHubTicket;
++  const { createApp } = await import("../app.js");
++  server = createApp().listen(0);
++  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++});
++
++afterAll(async () => {
++  server?.close();
++  await prisma?.$disconnect();
++  for (const [k, v] of Object.entries(previousEnv)) {
++    if (v === undefined) delete process.env[k];
++    else process.env[k] = v;
++  }
++});
++
++beforeEach(async () => {
++  await prisma.$executeRawUnsafe(`TRUNCATE used_hub_tickets, audit_logs, sessions, auth_tokens, users CASCADE`);
++});
++
++const now = () => Math.floor(Date.now() / 1000);
++const ticket = (over: Record<string, unknown> = {}) =>
++  sign(SECRET, { v: 1, app: "mail", sub: "FR-0042", name: "Priya Menon", role: "EMPLOYEE", email: "priya@focusrealm.test", ownEmail: true, iat: now(), exp: now() + 60, ...over });
++
++function call(path: string, opts: { method?: string; body?: unknown; cookie?: string } = {}) {
++  return fetch(`${base}${path}`, {
++    method: opts.method ?? (opts.body ? "POST" : "GET"),
++    headers: { ...(opts.cookie ? { cookie: opts.cookie } : {}), ...(opts.body ? { "content-type": "application/json" } : {}) },
++    body: opts.body ? JSON.stringify(opts.body) : undefined,
++  });
++}
++const signIn = (over: Record<string, unknown> = {}, cookie?: string) => call("/api/auth/hub", { body: { ticket: ticket(over) }, cookie });
++const cookieOf = (res: Response) => res.headers.get("set-cookie")?.split(";")[0] ?? "";
++const dataOf = async (res: Response) => ((await res.json()) as { data: Record<string, unknown> }).data;
++const errorOf = async (res: Response) => ((await res.json()) as { error: { code: string; details?: { reason?: string } } }).error;
++const makeUser = (data: { email: string; name?: string; role?: "FOUNDER" | "FOUNDER_OFFICE" | "EMPLOYEE"; status?: "ACTIVE" | "INVITED" | "DISABLED"; employeeCode?: string }) =>
++  prisma.user.create({ data: { name: "Someone", role: "EMPLOYEE", status: "ACTIVE", ...data } });
++const actions = async () => (await prisma.auditLog.findMany({ orderBy: { createdAt: "asc" } })).map((l) => l.action);
++
++describe("first sign-in", () => {
++  it("creates an employee account and a 12-hour session under /mail", async () => {
++    const res = await signIn();
++    expect(res.status).toBe(200);
++    expect(await dataOf(res)).toMatchObject({ employeeCode: "FR-0042", role: "EMPLOYEE", email: "priya@focusrealm.test", name: "Priya Menon" });
++
++    const cookie = res.headers.get("set-cookie") ?? "";
++    expect(cookie).toMatch(/^fr_mail_session=/);
++    expect(cookie).toMatch(/Path=\/mail;/);
++    expect(cookie).toMatch(/HttpOnly/);
++    const session = await prisma.session.findFirstOrThrow();
++    const hours = (session.expiresAt.getTime() - Date.now()) / 3_600_000;
++    expect(hours).toBeGreaterThan(11.9);
++    expect(hours).toBeLessThanOrEqual(12);
++
++    expect((await call("/api/auth/me", { cookie: cookieOf(res) })).status).toBe(200);
++    expect(await actions()).toEqual(["hub.user_created", "auth.login"]);
++  });
++
++  it("makes Workspace founders founders here", async () => {
++    expect(await dataOf(await signIn({ sub: "FR-0001", role: "FOUNDER" }))).toMatchObject({ role: "FOUNDER" });
++  });
++
++  it("keeps people who share a mailbox apart", async () => {
++    await signIn({ sub: "FR-0001", ownEmail: false });
++    const second = await dataOf(await signIn({ sub: "FR-0002", name: "Arjun", ownEmail: false }));
++    expect(second).toMatchObject({ employeeCode: "FR-0002", email: "fr-0002@no-email.invalid" });
++    expect(await prisma.user.count()).toBe(2);
++  });
++
++  it("works for someone without an email", async () => {
++    expect(await dataOf(await signIn({ email: undefined, ownEmail: undefined }))).toMatchObject({ email: "fr-0042@no-email.invalid" });
++  });
++
++  it("creates one account when two tabs open at once", async () => {
++    const results = await Promise.all([signIn(), signIn({ iat: now() - 1 })]);
++    expect(results.map((r) => r.status)).toEqual([200, 200]);
++    expect(await prisma.user.count()).toBe(1);
++  });
++});
++
++describe("accounts from before Workspace sign-in", () => {
++  it("links the account with the person's own email, so their work stays theirs", async () => {
++    // The name is the sender name on their campaigns, so it stays too
++    const old = await makeUser({ email: "Priya@focusrealm.test", name: "Priya M", role: "FOUNDER_OFFICE" });
++    expect(await dataOf(await signIn())).toMatchObject({ id: old.id, employeeCode: "FR-0042", role: "FOUNDER_OFFICE", name: "Priya M" });
++    expect(await prisma.user.count()).toBe(1);
++    expect(await actions()).toEqual(["hub.account_linked", "auth.login"]);
++  });
++
++  it("activates an account that was invited but never opened", async () => {
++    const old = await makeUser({ email: "priya@focusrealm.test", status: "INVITED" });
++    expect(await dataOf(await signIn())).toMatchObject({ id: old.id, status: "ACTIVE" });
++  });
++
++  it("doesn't link by an email several people use", async () => {
++    const old = await makeUser({ email: "priya@focusrealm.test" });
++    expect((await dataOf(await signIn({ ownEmail: false }))).id).not.toBe(old.id);
++  });
++
++  it("never hands a founder's account to someone who isn't one", async () => {
++    const founder = await makeUser({ email: "priya@focusrealm.test", role: "FOUNDER" });
++    const user = await dataOf(await signIn());
++    expect(user).toMatchObject({ role: "EMPLOYEE" });
++    expect(user.id).not.toBe(founder.id);
++  });
++
++  it("doesn't take an account that already belongs to another Workspace ID", async () => {
++    const other = await makeUser({ email: "priya@focusrealm.test", employeeCode: "FR-0007" });
++    expect((await dataOf(await signIn())).id).not.toBe(other.id);
++  });
++
++  it("lets a founder give an older account to a Workspace ID", async () => {
++    const old = await makeUser({ email: "old.name@gmail.test", name: "Priya (old)" });
++    const mine = await signIn();
++    const founder = cookieOf(await signIn({ sub: "FR-0001", role: "FOUNDER", email: "f@focusrealm.test" }));
++
++    const res = await call(`/api/users/${old.id}`, { method: "PATCH", body: { employeeCode: "fr-0042" }, cookie: founder });
++    expect(res.status).toBe(200);
++    expect((await call("/api/auth/me", { cookie: cookieOf(mine) })).status).toBe(401);
++    expect((await dataOf(await signIn({ iat: now() - 1 }))).id).toBe(old.id);
++  });
++
++  it("lets only founders do that", async () => {
++    const old = await makeUser({ email: "old.name@gmail.test" });
++    const cookie = cookieOf(await signIn());
++    expect((await call(`/api/users/${old.id}`, { method: "PATCH", body: { employeeCode: "FR-0042" }, cookie })).status).toBe(403);
++  });
++});
++
++describe("roles and access", () => {
++  it("follows the Workspace when someone stops being a founder, and signs out their other sessions", async () => {
++    await signIn({ sub: "FR-0001", role: "FOUNDER", email: "f@focusrealm.test" });
++    const before = cookieOf(await signIn({ role: "FOUNDER" }));
++    expect(await dataOf(await signIn({ iat: now() - 1 }))).toMatchObject({ role: "EMPLOYEE" });
++    expect((await call("/api/auth/me", { cookie: before })).status).toBe(401);
++    expect(await actions()).toContain("hub.role_synced");
++  });
++
++  it("never leaves the team without a founder", async () => {
++    await signIn({ role: "FOUNDER" });
++    expect(await dataOf(await signIn({ iat: now() - 1 }))).toMatchObject({ role: "FOUNDER" });
++  });
++
++  it("refuses someone whose access was switched off here", async () => {
++    await makeUser({ email: "x@focusrealm.test", employeeCode: "FR-0042", status: "DISABLED" });
++    const res = await signIn();
++    expect(res.status).toBe(403);
++    expect((await errorOf(res)).code).toBe("ACCESS_DISABLED");
++    expect(res.headers.get("set-cookie")).toBeNull();
++  });
++
++  it("doesn't let founders be made or removed here", async () => {
++    const cookie = cookieOf(await signIn({ sub: "FR-0001", role: "FOUNDER", email: "f@focusrealm.test" }));
++    const other = await makeUser({ email: "x@focusrealm.test" });
++    const res = await call(`/api/users/${other.id}`, { method: "PATCH", body: { role: "FOUNDER" }, cookie });
++    expect(res.status).toBe(400);
++    expect((await errorOf(res)).code).toBe("WORKSPACE_ROLE");
++    expect((await call(`/api/users/${other.id}`, { method: "PATCH", body: { role: "FOUNDER_OFFICE" }, cookie })).status).toBe(200);
++  });
++});
++
++describe("tickets", () => {
++  it.each([
++    ["expired", { iat: now() - 100, exp: now() - 40 }, "expired"],
++    ["meant for another app", { app: "hr" }, "wrong_app"],
++    ["valid for too long", { exp: now() + 3600 }, "too_long_lived"],
++    ["from the future", { iat: now() + 300, exp: now() + 360 }, "not_yet_valid"],
++    ["without a usable ID", { sub: "../x" }, "malformed"],
++  ])("refuses one %s", async (_name, over, reason) => {
++    const res = await signIn(over);
++    expect(res.status).toBe(401);
++    expect((await errorOf(res)).details?.reason).toBe(reason);
++  });
++
++  it("refuses one signed with another secret, or changed on the way", async () => {
++    const forged = sign("x".repeat(64), { v: 1, app: "mail", sub: "FR-0001", name: "X", role: "FOUNDER", iat: now(), exp: now() + 60 });
++    const [, sig] = ticket().split(".");
++    const changed = `${Buffer.from(JSON.stringify({ v: 1, app: "mail", sub: "FR-0001", name: "X", role: "FOUNDER", iat: now(), exp: now() + 60 })).toString("base64url")}.${sig}`;
++    for (const t of [forged, changed, "", "a.b.c"]) {
++      expect((await call("/api/auth/hub", { body: { ticket: t } })).status).toBe(401);
++    }
++    expect(await prisma.user.count()).toBe(0);
++  });
++
++  it("works once: a second browser is refused, a reload of the same one isn't", async () => {
++    const t = ticket();
++    const first = await call("/api/auth/hub", { body: { ticket: t } });
++    expect(first.status).toBe(200);
++    expect((await errorOf(await call("/api/auth/hub", { body: { ticket: t } }))).details?.reason).toBe("reused");
++    expect((await call("/api/auth/hub", { body: { ticket: t }, cookie: cookieOf(first) })).status).toBe(200);
++  });
++});
++
++describe("this app's own passwords", () => {
++  it("are off, along with invites and reset links", async () => {
++    expect(await dataOf(await call("/api/auth/mode"))).toEqual({ hubUrl: HUB });
++    const cookie = cookieOf(await signIn({ role: "FOUNDER" }));
++    const other = await makeUser({ email: "x@focusrealm.test" });
++    const attempts: [string, unknown][] = [
++      ["/api/auth/login", { email: "x@focusrealm.test", password: "whatever-1" }],
++      ["/api/auth/accept-invite", { token: "x".repeat(40), password: "whatever-1" }],
++      ["/api/auth/reset-password", { token: "x".repeat(40), password: "whatever-1" }],
++      ["/api/auth/password", { currentPassword: "a", newPassword: "whatever-1" }],
++      ["/api/users/invite", { email: "new@focusrealm.test", name: "New", role: "EMPLOYEE" }],
++      [`/api/users/${other.id}/reset-link`, {}],
++    ];
++    for (const [path, body] of attempts) {
++      const res = await call(path, { body, cookie });
++      expect([path, res.status, (await errorOf(res)).code]).toEqual([path, 403, "WORKSPACE_SIGN_IN"]);
++    }
++  });
++});
++
++describe("the record of who did what", () => {
++  it("keeps the Workspace ID and name with each entry, even after the account is renamed", async () => {
++    const cookie = cookieOf(await signIn({ sub: "FR-0001", role: "FOUNDER", name: "Asha Rao" }));
++    const { id } = await dataOf(await call("/api/auth/me", { cookie }));
++    await call(`/api/users/${id}`, { method: "PATCH", body: { name: "Asha R. Rao" }, cookie });
++
++    const log = async (query = "") => ((await (await call(`/api/activity${query}`, { cookie })).json()) as { data: { action: string; actor: unknown }[] }).data;
++    const update = (await log()).find((a) => a.action === "team.update")!;
++    expect(update.actor).toEqual({ employeeCode: "FR-0001", name: "Asha Rao" });
++    expect((await log()).some((a) => a.action === "auth.login")).toBe(false);
++
++    await call("/api/auth/logout", { method: "POST", cookie });
++    const again = cookieOf(await signIn({ sub: "FR-0001", role: "FOUNDER", iat: now() - 2 }));
++    const all = ((await (await call("/api/activity?signIns=true", { cookie: again })).json()) as { data: { action: string }[] }).data.map((a) => a.action);
++    expect(all).toEqual(expect.arrayContaining(["auth.login", "auth.logout"]));
++  });
++});
+diff --git a/src/server/services/send-worker.ts b/src/server/services/send-worker.ts
+index 6add5c598a6d8b22120f948fb529d53c1a0d05d6..cc63cad3fa326d60129f7f211ea960b63b19ce20 100644
+--- a/src/server/services/send-worker.ts
++++ b/src/server/services/send-worker.ts
+@@ -1318,6 +1318,7 @@ interface StepResult {
+ 
+ export class SendWorker {
+   private running = false;
++  private stopped = false;
+   private loop: Promise<void> | null = null;
+   private readonly campaignLastSentAt = new Map<string, number>();
+   private readonly mailboxLastSentAt = new Map<string, number>();
+@@ -1338,11 +1339,13 @@ export class SendWorker {
+   start() {
+     if (this.running) return;
+     this.running = true;
++    this.stopped = false;
+     this.loop = this.run();
+   }
+ 
+   async stop() {
+     this.running = false;
++    this.stopped = true;
+     this.wake();
+     await this.loop;
+   }
+@@ -1398,7 +1401,7 @@ export class SendWorker {
+     const cycleSentByMailbox = new Map<string, number>();
+     let lastMailboxes: MailboxCycleStats[] = [];
+ 
+-    while (this.now() < deadline) {
++    while (!this.stopped && this.now() < deadline) {
+       const res = await this.step(cycleSentByMailbox);
+       if (res.mailboxes.length > 0) {
+         lastMailboxes = res.mailboxes;
+@@ -1429,7 +1432,7 @@ export class SendWorker {
+         if (remainingMs <= 50 || waitMs >= remainingMs) {
+           return { handled, totalSent, stoppedBecause: "budget", mailboxes: lastMailboxes };
+         }
+-        await new Promise((r) => setTimeout(r, Math.min(waitMs, remainingMs, 5_000)));
++        await this.sleep(Math.min(waitMs, remainingMs, 5_000));
+       }
+     }
+ 
+diff --git a/src/server/services/team-service.ts b/src/server/services/team-service.ts
+index a433b032c2bfa67ab5627e7e2f7be810a2ff80b7..a145d80f44ff331ea6f27c9f691e466f5e45615f 100644
+--- a/src/server/services/team-service.ts
++++ b/src/server/services/team-service.ts
+@@ -55,7 +55,7 @@ ${emailBrandHeader()}
+   }
+ }
+ 
+-async function activeFounderCount(excludingUserId?: string) {
++export async function activeFounderCount(excludingUserId?: string) {
+   return prisma.user.count({ where: { role: "FOUNDER", status: "ACTIVE", ...(excludingUserId ? { id: { not: excludingUserId } } : {}) } });
+ }
+ 
+@@ -107,7 +107,7 @@ export async function inviteUser(req: Request, input: { email: string; name: str
+ export async function updateUser(
+   req: Request,
+   id: string,
+-  input: { name?: string; role?: UserRole; status?: "ACTIVE" | "DISABLED"; canSendWithoutApproval?: boolean }
++  input: { name?: string; role?: UserRole; status?: "ACTIVE" | "DISABLED"; canSendWithoutApproval?: boolean; employeeCode?: string }
+ ) {
+   const user = await prisma.user.findUnique({ where: { id } });
+   if (!user) throw AppError.notFound("USER_NOT_FOUND", "That person isn't on the team.");
+@@ -121,9 +121,20 @@ export async function updateUser(
+     throw AppError.badRequest("INVITE_PENDING", "This person hasn't accepted their invite yet.");
+   }
+ 
++  // A Workspace ID opens one account: linking it here takes it off the account that had it
++  const { employeeCode } = input;
++  if (employeeCode && employeeCode !== user.employeeCode) {
++    const holder = await prisma.user.findUnique({ where: { employeeCode } });
++    if (holder) {
++      await prisma.user.update({ where: { id: holder.id }, data: { employeeCode: null } });
++      await revokeAllSessions(holder.id);
++    }
++  }
++
+   const updated = await prisma.user.update({
+     where: { id },
+     data: {
++      ...(employeeCode ? { employeeCode } : {}),
+       ...(input.name !== undefined ? { name: input.name } : {}),
+       ...(input.role !== undefined ? { role: input.role } : {}),
+       ...(input.status !== undefined ? { status: input.status } : {}),
+@@ -147,6 +158,7 @@ export async function updateUser(
+       email: user.email,
+       ...(input.role && input.role !== user.role ? { role: input.role } : {}),
+       ...(input.status ? { status: input.status } : {}),
++      ...(employeeCode ? { employeeCode } : {}),
+       ...(input.canSendWithoutApproval !== undefined ? { canSendWithoutApproval: input.canSendWithoutApproval } : {}),
+       ...(offboardResult ? { offboardResult } : {}),
+     },
+diff --git a/src/shared/auth.ts b/src/shared/auth.ts
+index 0cbd8aa5aa14221d504653cba6ac4ec2a39d0bdb..72cbd13046785e6a3d9bf0b575b577d822ba4872 100644
+--- a/src/shared/auth.ts
++++ b/src/shared/auth.ts
+@@ -172,6 +172,8 @@ export function canAct(
+ export const SessionUserSchema = z.object({
+   id: z.string(),
+   email: EmailSchema,
++  /** Workspace ID (FR-0042) of people who sign in through the Focus Realm Workspace */
++  employeeCode: z.string().nullable().optional(),
+   name: z.string(),
+   role: UserRoleSchema,
+   status: UserStatusSchema,
+@@ -221,11 +223,19 @@ export interface TeamMemberDto extends SessionUser {
+   invitedBy: string | null;
+ }
+ 
++export const EmployeeCodeSchema = z
++  .string()
++  .trim()
++  .toUpperCase()
++  .regex(/^[A-Z0-9][A-Z0-9-]{1,31}$/, "Enter a Workspace ID, e.g. FR-0042");
++
+ export const UpdateUserSchema = z.object({
+   name: z.string().min(1).max(100).optional(),
+   role: UserRoleSchema.optional(),
+   status: z.enum(["ACTIVE", "DISABLED"]).optional(),
+   canSendWithoutApproval: z.boolean().optional(),
++  /** Links the account to a Workspace ID; moves the ID here if another account has it */
++  employeeCode: EmployeeCodeSchema.optional(),
+ });
+ export type UpdateUserInput = z.infer<typeof UpdateUserSchema>;
+ 
+@@ -248,3 +258,7 @@ export type AddCollaboratorInput = z.infer<typeof AddCollaboratorSchema>;
+ export const PASSWORD_MIN_LENGTH = 12;
+ export const SESSION_TTL_DAYS = 14;
+ export const SESSION_COOKIE_NAME = "fr_session";
++/** Workspace sign-in: short sessions, so someone who leaves loses access within the day */
++export const HUB_SESSION_TTL_HOURS = 12;
++/** Workspace sign-in: the Workspace uses fr_session on the same address, so this app has its own cookie */
++export const HUB_SESSION_COOKIE_NAME = "fr_mail_session";
+diff --git a/src/shared/hub.test.ts b/src/shared/hub.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e37d10e5c0a76a9d6e6d4ea202311aac605cbc17
+--- /dev/null
++++ b/src/shared/hub.test.ts
+@@ -0,0 +1,15 @@
++import { describe, expect, it } from "vitest";
++import { describeLogin, normalizeBasePath, placeholderEmail } from "./hub";
++
++describe("Focus Realm website helpers", () => {
++  it("normalizes the base path", () => {
++    for (const v of [undefined, "", "/", " "]) expect(normalizeBasePath(v)).toBe("/");
++    for (const v of ["mail", "/mail", "mail/", "/mail/"]) expect(normalizeBasePath(v)).toBe("/mail/");
++  });
++
++  it("shows the Workspace ID, and the email only if it is a real one", () => {
++    expect(describeLogin({ email: "a@b.co" })).toBe("a@b.co");
++    expect(describeLogin({ employeeCode: "FR-0042", email: "a@b.co" })).toBe("FR-0042 · a@b.co");
++    expect(describeLogin({ employeeCode: "FR-0042", email: placeholderEmail("FR-0042") })).toBe("FR-0042");
++  });
++});
+diff --git a/src/shared/hub.ts b/src/shared/hub.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef9a5b7eef00ce0f6e072772d11e123ea4865ddd
+--- /dev/null
++++ b/src/shared/hub.ts
+@@ -0,0 +1,24 @@
++// Mail Merge as part of the Focus Realm website: the Workspace serves it under /mail and signs people
++// in. On when FOCUS_REALM_HUB_SECRET and FOCUS_REALM_HUB_URL are set. See docs/AUTH.md.
++
++/** Normalizes VITE_BASE_PATH to "/" or "/segment/" */
++export function normalizeBasePath(value: string | undefined | null): string {
++  const trimmed = (value ?? "").trim().replace(/^\/+|\/+$/g, "");
++  return trimmed ? `/${trimmed}/` : "/";
++}
++
++/** GET /api/auth/mode — how people sign in to this deployment */
++export interface AuthModeDto {
++  /** The Workspace address if people sign in there, otherwise null */
++  hubUrl: string | null;
++}
++
++const PLACEHOLDER_DOMAIN = "@no-email.invalid";
++
++/** Accounts need a unique email, and Workspace mailboxes can be shared. This stands in for one. */
++export const placeholderEmail = (employeeCode: string) => `${employeeCode.toLowerCase()}${PLACEHOLDER_DOMAIN}`;
++
++/** "FR-0042 · name@company.com", leaving out what isn't there */
++export function describeLogin(user: { employeeCode?: string | null; email: string }): string {
++  return [user.employeeCode, user.email.endsWith(PLACEHOLDER_DOMAIN) ? null : user.email].filter(Boolean).join(" · ");
++}
+diff --git a/src/shared/types.ts b/src/shared/types.ts
+index 5a4faffc4d128d5de5bda6d175c4d1f2b8856998..5099918fbb381aaa8352e0c0c4b6090f8a6023ab 100644
+--- a/src/shared/types.ts
++++ b/src/shared/types.ts
+@@ -1682,6 +1682,8 @@ export interface ActivityDto {
+   entityType: string | null;
+   entityId: string | null;
+   user: UserRef | null;
++  /** Who did it, as recorded at the time (Workspace sign-in only) */
++  actor?: { employeeCode: string; name: string } | null;
+   createdAt: string;
+ }
+ 
+diff --git a/vite.config.ts b/vite.config.ts
+index 9dafade98c14d842d2ccddc44fdb8bed530e92b2..a6aa71fede08df0bbfa443d62569bc78dd50ea2b 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
+ import path from "path";
+ import fs from "fs";
+ import { parse } from "dotenv";
++import { normalizeBasePath } from "./src/shared/hub";
+ 
+ // Proxy to the API on the PORT the server reads from .env. Parsed directly: Vite's loadEnv()
+ // would also pick up the server's NODE_ENV=development and switch the client build to React's
+@@ -24,6 +25,8 @@ export default defineConfig(() => {
+   const apiTarget = `http://127.0.0.1:${serverPort()}`;
+ 
+   return {
++    // "/mail/" on the Focus Realm website
++    base: normalizeBasePath(process.env.VITE_BASE_PATH),
+     plugins: [react()],
+     // The root .env belongs to the server; the client needs no env vars.
+     envDir: path.resolve(__dirname, "src/client"),

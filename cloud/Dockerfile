@@ -2,7 +2,8 @@
 #
 # Each app's code is fetched from its own GitHub repository, so this builds the
 # same from any folder, and running the build again picks up the latest version
-# of all three.
+# of the Workspace, HR console and CRM. Mail Merge is a tested version: see
+# cloud/mail/README.md.
 FROM node:22-bookworm AS source
 ENV NEXT_TELEMETRY_DISABLED=1
 
@@ -36,6 +37,17 @@ RUN npm ci --no-audit --no-fund
 RUN VITE_BASE_PATH=/crm/ npm run build && npm ci --omit=dev --ignore-scripts --no-audit --no-fund -w apps/api \
  && rm -rf node_modules/@electric-sql
 
+FROM source AS mail
+COPY --from=workspace /src/cloud/mail /integration
+RUN /integration/fetch.sh /src
+WORKDIR /src
+RUN npm ci --no-audit --no-fund
+RUN VITE_BASE_PATH=/mail/ npm run build
+# Prisma's command-line tool, as for the Workspace.
+RUN mkdir -p /migrate && cp -r prisma /migrate/ && echo '{"private":true}' > /migrate/package.json && cd /migrate \
+ && npm install --no-audit --no-fund --omit=dev "prisma@$(node -p "require('/src/node_modules/prisma/package.json').version")"
+RUN npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+
 FROM node:22-bookworm-slim
 # Prisma's migration tool needs OpenSSL, which the slim image leaves out. The
 # full image is the same Debian release, so its copy fits.
@@ -54,6 +66,10 @@ COPY --from=crm --chown=node /src/supabase ./crm/supabase
 COPY --from=crm --chown=node /src/apps/api/package.json ./crm/apps/api/
 COPY --from=crm --chown=node /src/apps/api/dist ./crm/apps/api/dist
 COPY --from=crm --chown=node /src/apps/web/dist ./crm/apps/web/dist
+COPY --from=mail --chown=node /migrate ./migrate-mail
+COPY --from=mail --chown=node /src/package.json ./mail/
+COPY --from=mail --chown=node /src/node_modules ./mail/node_modules
+COPY --from=mail --chown=node /src/dist ./mail/dist
 USER node
 EXPOSE 8080
 CMD ["node", "server.mjs"]

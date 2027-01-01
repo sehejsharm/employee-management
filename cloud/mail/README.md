@@ -29,13 +29,11 @@ git rev-parse HEAD > ../employee-management/cloud/mail/version
 They start with `MAIL_` in `SITE_SETTINGS`. Until they are there, `/mail` keeps opening the previous Mail Merge.
 `settings.mjs` hands them over without anyone in between being able to read them:
 
-1. Mail Merge's author, in the Fr-Mailer folder:
+1. Mail Merge's author, in the Fr-Mailer folder, with the live app's settings in `.env`:
    ```sh
-   npx vercel env pull .env.live --environment=production
-   curl -sO https://raw.githubusercontent.com/sehejsharm/employee-management/HEAD/cloud/mail/settings.mjs
-   node settings.mjs seal .env.live
+   node -e "fetch('https://raw.githubusercontent.com/sehejsharm/employee-management/HEAD/cloud/mail/settings.mjs').then(r=>r.text()).then(t=>{const f=require('os').tmpdir()+'/settings.mjs';require('fs').writeFileSync(f,t);require('child_process').spawnSync('node',[f,'seal'],{stdio:'inherit'})})"
    ```
-   Vercel leaves settings marked Sensitive empty. If it says some are not found, fill those in in `.env.live` and run the last line again.
+   It prints one encrypted line to send back. If it says a setting is not found, or that the database is on this computer, put the live value in `.env` and run it again. `npx vercel env pull .env.live --environment=production` gets them from Vercel, except those marked Sensitive.
 2. The owner, in Google Cloud Shell: `node settings.mjs add <the line it printed>`. This also gives the site 2 GB of memory and adds the Cloud Scheduler job `focus-realm-mail`, which calls `/_site/mail` every ten minutes. It replaces the outside service that used to wake Mail Merge on Vercel; switch that one off.
 
 **`APP_SECRET` must be the original value.** It unlocks the saved mailbox passwords and the unsubscribe links in emails already sent.

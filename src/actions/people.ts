@@ -123,6 +123,10 @@ export async function updateMember(userId: string, input: z.input<typeof accessS
   // Founders always hold every grant.
   const grants = d.role === "FOUNDER" ? defaultGrants("FOUNDER") : { canAssignTasks: d.canAssignTasks, canManageOrg: d.canManageOrg, canManagePeople: d.canManagePeople };
 
+  if (userId === actor.id && !isFounder(actor) && (["canAssignTasks", "canManageOrg", "canManagePeople"] as const).some((k) => grants[k] && !target[k])) {
+    return { ok: false, error: "You can't give yourself more access. Ask a founder." };
+  }
+
   await db.$transaction([
     db.user.update({
       where: { id: userId },
@@ -184,8 +188,9 @@ export async function resetMemberPassword(userId: string): Promise<ActionResult<
 export async function revokeMemberSessions(userId: string): Promise<ActionResult> {
   const actor = await requireUser();
   if (!canManagePeople(actor)) return { ok: false, error: "You don't have permission to do that." };
-  const target = await db.user.findUnique({ where: { id: userId }, select: { firstName: true, lastName: true } });
+  const target = await db.user.findUnique({ where: { id: userId }, select: { firstName: true, lastName: true, role: true } });
   if (!target) return { ok: false, error: "That person no longer exists." };
+  if (target.role === "FOUNDER" && !isFounder(actor)) return { ok: false, error: "Only founders can sign a founder out." };
   const { count } = await db.session.deleteMany({ where: { userId } });
   await audit({ actorId: actor.id, action: "account.sessions_revoked", targetType: "user", targetId: userId, summary: `Signed ${fullName(target)} out everywhere` });
   return { ok: true, message: count ? `Signed out of ${count} device${count === 1 ? "" : "s"}.` : "They weren't signed in anywhere." };

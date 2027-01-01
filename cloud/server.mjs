@@ -242,6 +242,7 @@ function start(app) {
     const child = spawn(process.execPath, ["--require", `${ROOT}/request-context.cjs`, app.script], { cwd: app.cwd, env: app.env, stdio: "inherit" });
     app.child = child;
     let exited = false;
+    child.on("error", (e) => log(`${app.name} process: ${e.message}`)); // unheard, it would stop the whole site
     child.on("exit", (code) => {
       exited = true;
       app.child = null;
@@ -313,6 +314,7 @@ const JOBS = [
   { hour: 20, app: "workspace", path: "/api/cron/backup" }, // 02:20
 ];
 const ran = new Set();
+const JOB_PAUSE_MS = 20_000;
 
 async function runJobs(now = new Date()) {
   const results = [];
@@ -323,19 +325,22 @@ async function runJobs(now = new Date()) {
     ran.add(key);
     busy.add(key);
     void stayAwake();
-    try {
-      await start(app);
-      const res = await fetch(`http://127.0.0.1:${app.port}${job.path}`, { headers: { Authorization: `Bearer ${CRON_SECRET}` }, signal: AbortSignal.timeout(600_000) });
-      log(`job ${job.path}: ${res.status} ${(await res.text()).slice(0, 500)}`);
-      if (!res.ok) ran.delete(key);
-      results.push({ job: job.path, ok: res.ok });
-    } catch (e) {
-      ran.delete(key);
-      log(`job ${job.path} failed: ${e.message}`);
-      results.push({ job: job.path, ok: false });
-    } finally {
-      busy.delete(key);
+    let ok = false;
+    // A database that is waking up, or a dropped connection, shouldn't cost a day's backup: three tries, a little apart.
+    for (let attempt = 1; !ok && attempt <= 3; attempt++) {
+      if (attempt > 1) await new Promise((r) => setTimeout(r, JOB_PAUSE_MS));
+      try {
+        await start(app);
+        const res = await fetch(`http://127.0.0.1:${app.port}${job.path}`, { headers: { Authorization: `Bearer ${CRON_SECRET}` }, signal: AbortSignal.timeout(600_000) });
+        log(`job ${job.path}: ${res.status} ${(await res.text()).slice(0, 500)}`);
+        ok = res.ok;
+      } catch (e) {
+        log(`job ${job.path} failed: ${e.message}`);
+      }
     }
+    if (!ok) ran.delete(key);
+    results.push({ job: job.path, ok });
+    busy.delete(key);
   }
   return results;
 }

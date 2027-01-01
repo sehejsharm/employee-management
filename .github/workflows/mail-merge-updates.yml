@@ -43,7 +43,7 @@ jobs:
               npm ci --no-audit --no-fund
               npm run build
               npx vitest run src/shared/hub.test.ts src/server/services/background
-              npm run test:integration -- src/server/services/hub-sso.int.test.ts
+              npm run test:integration -- src/server/services/hub-sso.int.test.ts src/server/services/mail-audit.int.test.ts
               # Starts the way it does on the website: without the development packages
               npm prune --omit=dev --ignore-scripts --no-audit --no-fund
               export NODE_ENV=production PORT=3003 DATABASE_URL="$TEST_DATABASE_URL" APP_SECRET=0123456789abcdef0123456789abcdef

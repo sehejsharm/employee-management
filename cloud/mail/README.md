@@ -4,12 +4,12 @@ The code is in [Lopezzz56/Fr-Mailer](https://github.com/Lopezzz56/Fr-Mailer). Th
 
 - `version`: the commit in use
 - `fetch.sh`: gets that commit and adds the patch
-- `workspace-sign-in.patch`: what lets people sign in with their Workspace ID, and what Google Cloud needs. It is skipped once that repository contains it.
+- `workspace-sign-in.patch`: what lets people sign in with their Workspace ID, the founders' Mail audit page, and what Google Cloud needs. It is skipped once that repository contains it.
 
 ## Updates
 
 Every half hour, `.github/workflows/mail-merge-updates.yml` looks for new commits on that repository's
-`main`. It adds the patch, builds the app and tests sign-in and sending. If all of that works, it
+`main`. It adds the patch, builds the app and tests sign-in, sending and the mail audit. If all of that works, it
 updates `version`, which deploys the website. If not, the website keeps the version it has and GitHub
 emails whoever last changed the schedule.
 
@@ -40,7 +40,7 @@ They start with `MAIL_` in `SITE_SETTINGS`. Until they are there, `/mail` keeps 
 
 **`APP_SECRET` must be the original value.** It unlocks the saved mailbox passwords and the unsubscribe links in emails already sent.
 
-On first start the site adds one column and one table to the database, for signing in. It changes nothing that is there, and the author's own copy keeps working on the same database: the two take turns, so nothing is sent twice.
+On first start the site adds one column and one table to the database for signing in, and one table for the mail audit, filled with the emails sent so far. It changes nothing that is there, and the author's own copy keeps working on the same database: the two take turns, so nothing is sent twice.
 
 ## Moving the database to Focus Realm
 

@@ -18,10 +18,10 @@ index 9ff71cf80d0f8b16b04c57e71656e18e0add6c64..84baa5a7e13d60b587f90fca7ac1858b
  # Optional: "Write it for me" drafts templates with Google Gemini (https://aistudio.google.com/apikey).
  # Sent to Google: the brief, an optional example email, and merge-field names with coverage %.
 diff --git a/docs/AUTH.md b/docs/AUTH.md
-index eac51493d5505fc8bae6f059583cb09d8d54940b..f57f833b414464e0251a078605db027ea1478f68 100644
+index eac51493d5505fc8bae6f059583cb09d8d54940b..90a3e45b357d5af0afaf7ba603baa9ec83d4dd26 100644
 --- a/docs/AUTH.md
 +++ b/docs/AUTH.md
-@@ -25,6 +25,19 @@ Rules:
+@@ -25,9 +25,30 @@ Rules:
  - Invites and password resets use single-use hashed tokens. Invites last 7 days, resets 24 hours. Creating a new token invalidates the previous one.
  - Changing or resetting a password signs out every other session.
  
@@ -41,6 +41,17 @@ index eac51493d5505fc8bae6f059583cb09d8d54940b..f57f833b414464e0251a078605db027e
  ## Getting people in
  
  - **First founder:** `npm run user:create -- --email … --name "…" --role FOUNDER` prints an invite link.
+ - **Everyone else:** a founder uses Settings → Team → Invite. The link is shown for copying and, optionally, emailed from the mailbox.
+ - **Forgotten password:** a founder opens the member's menu → "Send password reset link".
+ - **Local demos:** `npm run db:seed-demo` creates demo accounts with fresh random passwords and prints them to the terminal. Keep those passwords private. It refuses to run in production.
++
++## Mail audit
++
++`/audit` shows founders (`mail_audit.view`) every email that left: who sent it, from which address, to whom, when and with what result. It reads `sent_emails`, which has one line per attempt and copies the names in, so a line outlives the account, campaign and mailbox.
++
++- **Campaign emails and follow-ups** are recorded by a database trigger on `sends`, in the step that marks them sent. That also covers any other copy of the app on the same database.
++- **Everything else** (replies, tests, invitations) goes through `getTransport()`, which records the email before it leaves. If that fails, the email isn't sent. Pass `record` with the person and campaign when you add a new kind of email.
++- The database refuses to change or delete lines. Only an unconfirmed email can still get its final result. Someone with full access to the database itself could switch that off.
 diff --git a/package-lock.json b/package-lock.json
 index 65f079e1233d8289c37258282583a3ffc5b46c6a..31d2b0550a2e28d2546cf7c81d163ef37fb2a818 100644
 --- a/package-lock.json
@@ -136,8 +147,145 @@ index 0000000000000000000000000000000000000000..2924e74017b748b741fa43cfd5601d2e
 +
 +-- CreateIndex
 +CREATE UNIQUE INDEX IF NOT EXISTS "users_employeeCode_key" ON "users"("employeeCode");
+diff --git a/prisma/migrations/20270101120000_sent_emails/migration.sql b/prisma/migrations/20270101120000_sent_emails/migration.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..73a730ea044ed9dffa1ec693e30afd94b462e21a
+--- /dev/null
++++ b/prisma/migrations/20270101120000_sent_emails/migration.sql
+@@ -0,0 +1,131 @@
++-- The Mail audit page: one permanent line for every email that leaves, or tries to. See docs/AUTH.md.
++-- Names are copied in, so a line stays complete after an account, campaign or mailbox is removed.
++
++CREATE TABLE "sent_emails" (
++    "id" TEXT NOT NULL,
++    "kind" TEXT NOT NULL,
++    "outcome" TEXT NOT NULL,
++    "sentAt" TIMESTAMPTZ NOT NULL,
++    "userId" TEXT,
++    "employeeCode" TEXT,
++    "userName" TEXT,
++    "approvedByName" TEXT,
++    "fromEmail" TEXT NOT NULL,
++    "fromName" TEXT,
++    "toEmail" TEXT NOT NULL,
++    "subject" TEXT NOT NULL,
++    "campaignId" TEXT,
++    "campaignName" TEXT,
++    "recordedAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "sent_emails_pkey" PRIMARY KEY ("id"),
++    CONSTRAINT "sent_emails_kind_check" CHECK ("kind" IN ('CAMPAIGN', 'FOLLOW_UP', 'REPLY', 'TEST', 'SYSTEM')),
++    CONSTRAINT "sent_emails_outcome_check" CHECK ("outcome" IN ('SENT', 'UNCONFIRMED', 'NOT_SENT'))
++);
++
++CREATE INDEX "sent_emails_sentAt_idx" ON "sent_emails"("sentAt");
++CREATE INDEX "sent_emails_userId_sentAt_idx" ON "sent_emails"("userId", "sentAt");
++CREATE INDEX "sent_emails_fromEmail_sentAt_idx" ON "sent_emails"("fromEmail", "sentAt");
++CREATE INDEX "sent_emails_toEmail_idx" ON "sent_emails"("toEmail");
++
++-- Supabase offers every table without this on its public API. The app itself connects as the owner.
++ALTER TABLE "sent_emails" ENABLE ROW LEVEL SECURITY;
++ALTER TABLE "used_hub_tickets" ENABLE ROW LEVEL SECURITY;
++
++-- Permanent: the only change allowed is how an unconfirmed email turned out.
++CREATE FUNCTION "protect_sent_emails"() RETURNS trigger LANGUAGE plpgsql AS $$
++BEGIN
++  IF TG_OP = 'UPDATE' THEN
++    IF OLD."outcome" = 'UNCONFIRMED' AND to_jsonb(NEW) - 'outcome' = to_jsonb(OLD) - 'outcome' THEN
++      RETURN NEW;
++    END IF;
++  END IF;
++  RAISE EXCEPTION 'sent_emails is a permanent record: lines cannot be changed or deleted';
++END $$;
++CREATE TRIGGER "sent_emails_protect" BEFORE UPDATE OR DELETE ON "sent_emails" FOR EACH ROW EXECUTE FUNCTION "protect_sent_emails"();
++CREATE TRIGGER "sent_emails_protect_all" BEFORE TRUNCATE ON "sent_emails" FOR EACH STATEMENT EXECUTE FUNCTION "protect_sent_emails"();
++
++-- Campaign emails and follow-ups: recorded in the same step that marks them sent, whichever copy of the
++-- app sends them. Each attempt has its own line.
++CREATE FUNCTION "log_campaign_email"() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
++BEGIN
++  IF NEW."status"::text NOT IN ('SENT', 'UNKNOWN', 'FAILED') THEN
++    RETURN NULL;
++  END IF;
++  IF TG_OP = 'UPDATE' THEN
++    IF NEW."status" = OLD."status" THEN
++      RETURN NULL;
++    END IF;
++  END IF;
++  INSERT INTO "sent_emails" ("id", "kind", "outcome", "sentAt", "userId", "employeeCode", "userName", "approvedByName", "fromEmail", "fromName", "toEmail", "subject", "campaignId", "campaignName")
++  SELECT
++    'send:' || NEW."id" || ':' || NEW."attempts",
++    CASE WHEN NEW."stepIndex" > 0 THEN 'FOLLOW_UP' ELSE 'CAMPAIGN' END,
++    CASE NEW."status"::text WHEN 'SENT' THEN 'SENT' WHEN 'UNKNOWN' THEN 'UNCONFIRMED' ELSE 'NOT_SENT' END,
++    COALESCE(NEW."sentAt", NEW."dispatchStartedAt", NEW."claimedAt", NEW."updatedAt"),
++    u."id", u."employeeCode", u."name",
++    CASE WHEN a."id" IS DISTINCT FROM u."id" THEN a."name" END,
++    lower(COALESCE(NEW."fromEmailSnapshot", m."email"::text, c."fromEmail"::text, '')),
++    COALESCE(NEW."fromNameSnapshot", c."fromName"),
++    lower(NEW."email"::text), NEW."subject", c."id", c."name"
++  FROM "campaigns" c
++  LEFT JOIN "users" u ON u."id" = COALESCE(NEW."sentByUserId", c."createdById")
++  LEFT JOIN "users" a ON a."id" = c."approvedById"
++  LEFT JOIN "mailbox_accounts" m ON m."id" = COALESCE(NEW."mailboxId", c."mailboxId")
++  WHERE c."id" = NEW."campaignId"
++  ON CONFLICT ("id") DO UPDATE SET "outcome" = EXCLUDED."outcome" WHERE "sent_emails"."outcome" = 'UNCONFIRMED' AND EXCLUDED."outcome" <> 'UNCONFIRMED';
++  RETURN NULL;
++END $$;
++CREATE TRIGGER "sends_log_email" AFTER INSERT OR UPDATE OF "status" ON "sends" FOR EACH ROW EXECUTE FUNCTION "log_campaign_email"();
++
++-- Replies and tests from before this change, or from a copy of the app without it: taken from the activity
++-- log. This version records them itself before they leave, and marks the activity entry "recorded".
++CREATE FUNCTION "log_activity_email"() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
++BEGIN
++  IF jsonb_exists(NEW."metadata", 'recorded') THEN
++    RETURN NULL;
++  END IF;
++  IF NEW."action" = 'conversation.reply.sent' THEN
++    INSERT INTO "sent_emails" ("id", "kind", "outcome", "sentAt", "userId", "employeeCode", "userName", "fromEmail", "fromName", "toEmail", "subject", "campaignId", "campaignName")
++    SELECT 'reply:' || NEW."id", 'REPLY', 'SENT', NEW."createdAt", NEW."userId", u."employeeCode", u."name",
++      lower(COALESCE(r."senderEmail", m."email"::text, '')), COALESCE(r."senderName", u."name"),
++      lower(v."recipientEmail"::text), COALESCE(r."subject", v."subject"), c."id", c."name"
++    FROM "conversations" v
++    JOIN "campaigns" c ON c."id" = v."campaignId"
++    LEFT JOIN "users" u ON u."id" = NEW."userId"
++    LEFT JOIN "mailbox_accounts" m ON m."id" = c."mailboxId"
++    LEFT JOIN LATERAL (
++      SELECT * FROM "conversation_messages" x
++      WHERE x."conversationId" = v."id" AND x."direction"::text = 'OUTBOUND' AND x."sendId" IS NULL AND x."sentAt" <= NEW."createdAt"
++      ORDER BY x."sentAt" DESC LIMIT 1
++    ) r ON true
++    WHERE v."id" = NEW."entityId"
++    ON CONFLICT ("id") DO NOTHING;
++  ELSIF NEW."action" = 'campaign.test_send' THEN
++    INSERT INTO "sent_emails" ("id", "kind", "outcome", "sentAt", "userId", "employeeCode", "userName", "fromEmail", "fromName", "toEmail", "subject", "campaignId", "campaignName")
++    SELECT DISTINCT 'test:' || NEW."id" || ':' || lower(t.address), 'TEST',
++      -- The activity log only says how many failed, not which
++      CASE WHEN COALESCE(NEW."metadata"->>'failed', '0') = '0' THEN 'SENT' ELSE 'UNCONFIRMED' END,
++      NEW."createdAt", NEW."userId", u."employeeCode", u."name",
++      lower(COALESCE(m."email"::text, c."fromEmail"::text, '')), c."fromName", lower(t.address),
++      '[Test] ' || COALESCE(NEW."metadata"->>'template', ''), c."id", c."name"
++    FROM jsonb_array_elements_text(CASE jsonb_typeof(NEW."metadata"->'to') WHEN 'array' THEN NEW."metadata"->'to' WHEN 'string' THEN jsonb_build_array(NEW."metadata"->'to') ELSE '[]'::jsonb END) AS t(address)
++    LEFT JOIN "campaigns" c ON c."id" = NEW."entityId"
++    LEFT JOIN "users" u ON u."id" = NEW."userId"
++    LEFT JOIN "mailbox_accounts" m ON m."id" = c."mailboxId"
++    ON CONFLICT ("id") DO NOTHING;
++  END IF;
++  RETURN NULL;
++END $$;
++CREATE TRIGGER "audit_logs_log_email" AFTER INSERT ON "audit_logs" FOR EACH ROW
++  WHEN (NEW."action" IN ('conversation.reply.sent', 'campaign.test_send')) EXECUTE FUNCTION "log_activity_email"();
++
++-- Everything sent so far, through the same two rules.
++CREATE TEMP TABLE "past_sends" (LIKE "sends");
++CREATE TRIGGER "past" AFTER INSERT ON "past_sends" FOR EACH ROW EXECUTE FUNCTION "log_campaign_email"();
++INSERT INTO "past_sends" SELECT * FROM "sends" WHERE "status"::text IN ('SENT', 'UNKNOWN', 'FAILED');
++DROP TABLE "past_sends";
++CREATE TEMP TABLE "past_activity" (LIKE "audit_logs");
++CREATE TRIGGER "past" AFTER INSERT ON "past_activity" FOR EACH ROW EXECUTE FUNCTION "log_activity_email"();
++INSERT INTO "past_activity" SELECT * FROM "audit_logs" WHERE "action" IN ('conversation.reply.sent', 'campaign.test_send');
++DROP TABLE "past_activity";
 diff --git a/prisma/schema.prisma b/prisma/schema.prisma
-index 4f027ea13258e5f7cc25fae71dc204e1d40829cc..2244ba6ad2be82c8ce1950f29fdb33485de719c8 100644
+index 4f027ea13258e5f7cc25fae71dc204e1d40829cc..8a43b533ec568aa91cb9d9e6c7364183a6528389 100644
 --- a/prisma/schema.prisma
 +++ b/prisma/schema.prisma
 @@ -692,6 +692,8 @@ model Enrichment {
@@ -149,7 +297,7 @@ index 4f027ea13258e5f7cc25fae71dc204e1d40829cc..2244ba6ad2be82c8ce1950f29fdb3348
    name         String
    role         UserRole   @default(EMPLOYEE)
    status       UserStatus @default(INVITED)
-@@ -863,6 +865,16 @@ model AuditLog {
+@@ -863,6 +865,42 @@ model AuditLog {
    @@map("audit_logs")
  }
  
@@ -163,11 +311,37 @@ index 4f027ea13258e5f7cc25fae71dc204e1d40829cc..2244ba6ad2be82c8ce1950f29fdb3348
 +  @@map("used_hub_tickets")
 +}
 +
++/// One permanent line for every email that leaves, for the Mail audit page. Campaign emails are written by
++/// database triggers, and the database refuses changes and deletions: see the sent_emails migration.
++model SentEmail {
++  id             String   @id
++  kind           String // CAMPAIGN, FOLLOW_UP, REPLY, TEST, SYSTEM
++  outcome        String // SENT, UNCONFIRMED, NOT_SENT
++  sentAt         DateTime @db.Timestamptz
++  userId         String?
++  employeeCode   String?
++  userName       String?
++  approvedByName String?
++  fromEmail      String
++  fromName       String?
++  toEmail        String
++  subject        String
++  campaignId     String?
++  campaignName   String?
++  recordedAt     DateTime @default(now()) @db.Timestamptz
++
++  @@index([sentAt])
++  @@index([userId, sentAt])
++  @@index([fromEmail, sentAt])
++  @@index([toEmail])
++  @@map("sent_emails")
++}
++
  // Small key/value state, e.g. the IMAP monitor's last processed UID
  model Setting {
    id        String   @id @default(cuid())
 diff --git a/src/client/App.tsx b/src/client/App.tsx
-index 54846989f22a74c6a9eed0c219366016b8450930..885e0126b61650455f391f262dbfef960f391f0f 100644
+index 54846989f22a74c6a9eed0c219366016b8450930..8953df5565cc4186db3d6aef70c7b137ef3cacd1 100644
 --- a/src/client/App.tsx
 +++ b/src/client/App.tsx
 @@ -52,6 +52,7 @@ const router = createBrowserRouter([
@@ -178,7 +352,15 @@ index 54846989f22a74c6a9eed0c219366016b8450930..885e0126b61650455f391f262dbfef96
        { path: "/accept-invite", lazy: page(() => import("./pages/auth/TokenPages"), (m) => m.AcceptInvitePage) },
        { path: "/reset-password", lazy: page(() => import("./pages/auth/TokenPages"), (m) => m.ResetPasswordPage) },
        {
-@@ -83,7 +84,7 @@ const router = createBrowserRouter([
+@@ -73,6 +74,7 @@ const router = createBrowserRouter([
+               { path: "lists", element: <Navigate to="/contacts?view=lists" replace /> },
+               { path: "lists/:id", lazy: page(() => import("./pages/audience/ListsPage"), (m) => m.ListDetailPage) },
+               { path: "suppressions", lazy: page(() => import("./pages/audience/SuppressionsPage"), (m) => m.SuppressionsPage) },
++              { path: "audit", lazy: page(() => import("./pages/audit/MailAuditPage"), (m) => m.MailAuditPage) },
+               { path: "settings", lazy: page(() => import("./pages/settings/SettingsPage"), (m) => m.SettingsPage) },
+               { path: "settings/:tab", lazy: page(() => import("./pages/settings/SettingsPage"), (m) => m.SettingsPage) },
+               { path: "dashboard", element: <Navigate to="/" replace /> },
+@@ -83,7 +85,7 @@ const router = createBrowserRouter([
        },
      ],
    },
@@ -223,10 +405,10 @@ index 4fa5d9dd2cd0056cdccf31c47360b005ccde5ea2..7c7aaff0d26d745948524d1e835a1e0b
                download
              >
 diff --git a/src/client/components/layout/AppShell.tsx b/src/client/components/layout/AppShell.tsx
-index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69dd4a7727 100644
+index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..62e80091f3f0b887c2fa92d9d69ac81ab07ce652 100644
 --- a/src/client/components/layout/AppShell.tsx
 +++ b/src/client/components/layout/AppShell.tsx
-@@ -2,9 +2,12 @@
+@@ -2,10 +2,14 @@
  import { useEffect, useRef, useState } from "react";
  import { Link, NavLink, Outlet, useNavigation } from "react-router-dom";
  import {
@@ -237,9 +419,11 @@ index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69
    LayoutDashboard,
 +  LayoutGrid,
    LogOut,
++  MailSearch,
    Send,
    Settings,
-@@ -13,8 +16,10 @@ import {
+   Users,
+@@ -13,8 +17,10 @@ import {
  } from "lucide-react";
  import { cn } from "../../lib/cn";
  import { useAuth } from "../../lib/auth";
@@ -250,7 +434,24 @@ index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69
  import { BrandLockup } from "./Brand";
  import { ThemeToggle } from "../ui/ThemeToggle";
  import { NotificationsButton } from "../ui/NotificationsButton";
-@@ -112,6 +117,7 @@ function NavItemLink({ item }: { item: NavItem }) {
+@@ -31,7 +37,7 @@ interface NavItem {
+   badge?: string;
+ }
+ 
+-function getNavSections(): { title: string; items: NavItem[] }[] {
++function getNavSections(mailAudit: boolean): { title: string; items: NavItem[] }[] {
+   return [
+     {
+       title: "Workspace",
+@@ -39,6 +45,7 @@ function getNavSections(): { title: string; items: NavItem[] }[] {
+         { to: "/campaigns", label: "Campaigns", icon: Send },
+         { to: "/contacts", label: "Contacts", icon: Users },
+         { to: "/templates", label: "Templates", icon: FileText },
++        ...(mailAudit ? [{ to: "/audit", label: "Mail audit", icon: MailSearch }] : []),
+       ],
+     },
+   ];
+@@ -112,6 +119,7 @@ function NavItemLink({ item }: { item: NavItem }) {
  
  function UserCard() {
    const { user, logout } = useAuth();
@@ -258,7 +459,7 @@ index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69
    const [open, setOpen] = useState(false);
    const ref = useRef<HTMLDivElement>(null);
  
-@@ -150,7 +156,7 @@ function UserCard() {
+@@ -150,7 +158,7 @@ function UserCard() {
          >
            <div className="border-b border-line px-3 py-2">
              <p className="truncate text-xs font-semibold text-ink">{user.name}</p>
@@ -267,7 +468,7 @@ index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69
              <div className="mt-1 flex items-center gap-1.5 flex-wrap">
                <span className="inline-block rounded bg-surface-sunken px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
                  {ROLE_LABELS[user.role]}
-@@ -168,7 +174,7 @@ function UserCard() {
+@@ -168,7 +176,7 @@ function UserCard() {
              onClick={() => setOpen(false)}
              className="block rounded-lg px-3 py-2 text-[13px] font-medium text-ink transition-colors hover:bg-surface-muted mt-1"
            >
@@ -276,13 +477,15 @@ index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69
            </NavLink>
            <button
              role="menuitem"
-@@ -183,6 +189,42 @@ function UserCard() {
+@@ -183,9 +191,45 @@ function UserCard() {
    );
  }
  
+-function SidebarContent() {
 +/** The other Focus Realm apps on the same website. Each checks for itself who may open it. */
 +function HubLinks({ compact = false }: { compact?: boolean }) {
-+  const { user } = useAuth();
+   const { user } = useAuth();
+-  const sections = getNavSections();
 +  const hubUrl = useHubUrl().data;
 +  if (!hubUrl) return null;
 +  const links = [
@@ -316,10 +519,13 @@ index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69
 +  );
 +}
 +
- function SidebarContent() {
-   const { user } = useAuth();
-   const sections = getNavSections();
-@@ -210,6 +252,7 @@ function SidebarContent() {
++function SidebarContent() {
++  const { user, can } = useAuth();
++  const sections = getNavSections(can("mail_audit.view"));
+   const homeLabel = user?.role === "EMPLOYEE" ? "Today" : user?.role === "FOUNDER_OFFICE" ? "Queue" : "Overview";
+   const settingsPath = user?.role === "EMPLOYEE" ? "/settings/account" : user?.role === "FOUNDER" ? "/settings/mailbox" : "/settings/team";
+ 
+@@ -210,6 +254,7 @@ function SidebarContent() {
              </div>
            </div>
          ))}
@@ -327,11 +533,29 @@ index 7eace64bea63f64fc1f2a0ccba51234ba22061d1..5aad4eaaee5396edc13c3f2a4b67cc69
        </nav>
        <div className="space-y-1.5 border-t border-line p-3">
          <NavItemLink item={{ to: settingsPath, label: "Settings", icon: Settings }} />
-@@ -319,6 +362,7 @@ export function AppShell() {
+@@ -294,7 +339,7 @@ function NavigationProgress() {
+ }
+ 
+ export function AppShell() {
+-  const { user } = useAuth();
++  const { user, can } = useAuth();
+   const settingsPath = user?.role === "EMPLOYEE" ? "/settings/account" : user?.role === "FOUNDER" ? "/settings/mailbox" : "/settings/team";
+ 
+   return (
+@@ -319,6 +364,16 @@ export function AppShell() {
          <header className="sticky top-0 z-dropdown flex h-14 w-full items-center justify-between border-b border-line bg-surface/95 px-4 backdrop-blur-md lg:hidden">
            <BrandLockup size="md" />
            <div className="flex items-center gap-2">
 +            <HubLinks compact />
++            {can("mail_audit.view") && (
++              <Link
++                to="/audit"
++                aria-label="Mail audit"
++                className="flex h-9 w-9 items-center justify-center rounded-full text-ink-subtle transition-colors hover:bg-surface-muted hover:text-ink"
++              >
++                <MailSearch className="h-4 w-4" />
++              </Link>
++            )}
              <Link
                to={settingsPath}
                aria-label="Settings"
@@ -466,6 +690,262 @@ index 86afbbf8a18040e3d5905dd9336bb7bc067807ae..f1ca7290256ac3ac6128f4ce354838bf
  
  export const useNotifications = () =>
    useQuery({
+diff --git a/src/client/pages/audit/MailAuditPage.tsx b/src/client/pages/audit/MailAuditPage.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..40232a2e472fc473df2dc0c1c93d9198e8c1917d
+--- /dev/null
++++ b/src/client/pages/audit/MailAuditPage.tsx
+@@ -0,0 +1,250 @@
++// Mail audit (founders only): who sent how many emails, from which address, and to whom
++import { useState } from "react";
++import { Link } from "react-router-dom";
++import { keepPreviousData, useQuery } from "@tanstack/react-query";
++import { Download, MailSearch, X } from "lucide-react";
++import { api, apiUrl, qs } from "../../lib/api";
++import { useDebounced, useTitle } from "../../lib/hooks";
++import { useAuth } from "../../lib/auth";
++import { num, plural } from "../../lib/format";
++import { PageHeader } from "../../components/ui/Navigation";
++import { Card, Panel, Stat } from "../../components/ui/Card";
++import { Badge, type Tone } from "../../components/ui/Badge";
++import { Button, buttonClasses } from "../../components/ui/Button";
++import { SearchInput, SelectField, TextField } from "../../components/ui/Field";
++import { DataTable, Pagination, type Column } from "../../components/ui/DataTable";
++import { Callout, EmptyState, ErrorState } from "../../components/ui/Feedback";
++import type { Pagination as PaginationInfo } from "@shared/types";
++import {
++  MAIL_KIND_LABELS,
++  MAIL_OUTCOME_LABELS,
++  NOBODY,
++  type MailAuditSummaryDto,
++  type MailOutcome,
++  type MailSenderDto,
++  type SentEmailDto,
++} from "@shared/mail-audit";
++
++const PERIODS = [
++  { value: "today", label: "Today" },
++  { value: "7", label: "Last 7 days" },
++  { value: "30", label: "Last 30 days" },
++  { value: "all", label: "All time" },
++  { value: "custom", label: "Choose dates" },
++];
++const OUTCOME_TONE: Record<MailOutcome, Tone> = { SENT: "success", UNCONFIRMED: "warning", NOT_SENT: "danger" };
++
++const timeFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit" });
++const time = (iso: string) => <span className="whitespace-nowrap text-ink-muted">{timeFmt.format(new Date(iso))}</span>;
++
++/** Midnight here, `days` from today or from a yyyy-mm-dd date */
++function midnight(days: number, date?: string) {
++  const d = date ? new Date(`${date}T00:00:00`) : new Date();
++  d.setHours(0, 0, 0, 0);
++  d.setDate(d.getDate() + days);
++  return d.toISOString();
++}
++
++function range(period: string, first: string, last: string): { from?: string; to?: string } {
++  if (period === "all") return {};
++  if (period === "custom") return { from: first ? midnight(0, first) : undefined, to: last ? midnight(1, last) : undefined };
++  return { from: midnight(period === "today" ? 0 : 1 - Number(period)) };
++}
++
++function Person({ of }: { of: { userName: string | null; employeeCode: string | null } }) {
++  if (!of.userName) return <span className="text-ink-subtle">Nobody recorded</span>;
++  return (
++    <div className="min-w-0">
++      <p className="whitespace-nowrap font-medium">{of.userName}</p>
++      {of.employeeCode && <p className="text-2xs text-ink-subtle">{of.employeeCode}</p>}
++    </div>
++  );
++}
++
++const SENDER_COLUMNS: Column<MailSenderDto>[] = [
++  { key: "person", header: "Person", cell: (s) => <Person of={s} /> },
++  { key: "from", header: "Sent from", cell: (s) => s.fromEmail },
++  { key: "emails", header: "Emails", cell: (s) => <span className="tabular font-semibold">{num(s.emails)}</span> },
++  { key: "recipients", header: "Recipients", cell: (s) => <span className="tabular">{num(s.recipients)}</span> },
++  { key: "notSent", header: "Not sent", cell: (s) => <span className={s.notSent ? "tabular text-danger" : "tabular text-ink-faint"}>{num(s.notSent)}</span> },
++  { key: "last", header: "Last email", cell: (s) => time(s.lastAt) },
++];
++
++const EMAIL_COLUMNS: Column<SentEmailDto>[] = [
++  { key: "time", header: "Time", cell: (e) => time(e.sentAt) },
++  {
++    key: "person",
++    header: "Sent by",
++    cell: (e) => (
++      <>
++        <Person of={e} />
++        {e.approvedByName && <p className="whitespace-nowrap text-2xs text-ink-subtle">Approved by {e.approvedByName}</p>}
++      </>
++    ),
++  },
++  { key: "from", header: "From", cell: (e) => e.fromEmail },
++  { key: "to", header: "To", cell: (e) => <span className="font-medium">{e.toEmail}</span> },
++  {
++    key: "subject",
++    header: "Subject",
++    cell: (e) => (
++      <div className="min-w-[12rem] max-w-xs">
++        <p className="truncate" title={e.subject}>{e.subject}</p>
++        {e.campaignId && e.campaignName && (
++          <Link to={`/campaigns/${e.campaignId}`} className="block truncate text-2xs text-ink-subtle hover:text-brand">{e.campaignName}</Link>
++        )}
++      </div>
++    ),
++  },
++  { key: "kind", header: "Type", cell: (e) => <span className="whitespace-nowrap text-ink-muted">{MAIL_KIND_LABELS[e.kind]}</span> },
++  { key: "outcome", header: "Result", cell: (e) => <Badge tone={OUTCOME_TONE[e.outcome]}>{MAIL_OUTCOME_LABELS[e.outcome]}</Badge> },
++];
++
++export function MailAuditPage() {
++  useTitle("Mail audit");
++  const { can } = useAuth();
++  const allowed = can("mail_audit.view");
++  const [period, setPeriod] = useState("30");
++  const [first, setFirst] = useState("");
++  const [last, setLast] = useState("");
++  const [person, setPerson] = useState("");
++  const [mailbox, setMailbox] = useState("");
++  const [kind, setKind] = useState("");
++  const [search, setSearch] = useState("");
++  const [page, setPage] = useState(1);
++  /** Any other filter starts again at the first page */
++  const on = (set: (v: string) => void) => (value: string) => {
++    set(value);
++    setPage(1);
++  };
++
++  const filters = qs({ ...range(period, first, last), person, mailbox, kind, search: useDebounced(search) });
++  const join = filters ? "&" : "?";
++  const summary = useQuery({
++    queryKey: ["mail-audit", "summary", filters],
++    queryFn: () => api.get<MailAuditSummaryDto>(`/api/mail-audit/summary${filters}`).then((r) => r.data),
++    placeholderData: keepPreviousData,
++    enabled: allowed,
++  });
++  const emails = useQuery({
++    queryKey: ["mail-audit", "emails", filters, page],
++    queryFn: () => api.get<SentEmailDto[]>(`/api/mail-audit${filters}${join}page=${page}&pageSize=50`) as Promise<{ data: SentEmailDto[]; pagination?: PaginationInfo }>,
++    placeholderData: keepPreviousData,
++    enabled: allowed,
++  });
++
++  if (!allowed) {
++    return (
++      <>
++        <PageHeader title="Mail audit" />
++        <Callout tone="info">Only founders can see this page.</Callout>
++      </>
++    );
++  }
++
++  const totals = summary.data?.totals;
++  const narrowed = Boolean(person || mailbox || kind || search);
++  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
++  return (
++    <>
++      <PageHeader
++        title="Mail audit"
++        description="Every email sent from Mail Merge: who sent it, from which address and to whom. Records can't be edited or deleted in the app."
++        actions={
++          <a href={apiUrl(`/api/mail-audit/export.csv${filters}${join}timeZone=${encodeURIComponent(timeZone)}`)} download className={buttonClasses("secondary")}>
++            <Download className="h-4 w-4" />
++            Download CSV
++          </a>
++        }
++      />
++
++      <div className="space-y-5">
++        <Card>
++          <div className="flex flex-wrap items-end gap-3 p-4">
++            <SelectField aria-label="Period" value={period} onChange={(e) => on(setPeriod)(e.target.value)} options={PERIODS} className="w-full sm:w-40" />
++            {period === "custom" && (
++              <>
++                <TextField aria-label="First day" type="date" value={first} max={last || undefined} onChange={(e) => on(setFirst)(e.target.value)} className="w-full sm:w-40" />
++                <TextField aria-label="Last day" type="date" value={last} min={first || undefined} onChange={(e) => on(setLast)(e.target.value)} className="w-full sm:w-40" />
++              </>
++            )}
++            <SelectField
++              aria-label="Person"
++              value={person}
++              onChange={(e) => on(setPerson)(e.target.value)}
++              options={[{ value: "", label: "Everyone" }, ...(summary.data?.people ?? []).map((p) => ({ value: p.id, label: p.name }))]}
++              className="w-full sm:w-52"
++            />
++            <SelectField
++              aria-label="Sending address"
++              value={mailbox}
++              onChange={(e) => on(setMailbox)(e.target.value)}
++              options={[{ value: "", label: "All addresses" }, ...(summary.data?.mailboxes ?? []).map((m) => ({ value: m, label: m }))]}
++              className="w-full sm:w-56"
++            />
++            <SelectField
++              aria-label="Type"
++              value={kind}
++              onChange={(e) => on(setKind)(e.target.value)}
++              options={[{ value: "", label: "All types" }, ...Object.entries(MAIL_KIND_LABELS).map(([value, label]) => ({ value, label }))]}
++              className="w-full sm:w-36"
++            />
++            <SearchInput value={search} onChange={on(setSearch)} placeholder="Recipient, subject or campaign" className="w-full sm:w-72" />
++            {narrowed && (
++              <Button variant="ghost" icon={<X className="h-4 w-4" />} onClick={() => [setPerson, setMailbox, setKind, setSearch].forEach((set) => on(set)(""))}>
++                Clear
++              </Button>
++            )}
++          </div>
++          <div className="grid grid-cols-2 gap-4 border-t border-line p-5 sm:grid-cols-4">
++            <Stat label="Emails sent" value={totals ? num(totals.emails) : "–"} hint={totals?.notSent ? `${num(totals.notSent)} more not sent` : undefined} />
++            <Stat label="Recipients" value={totals ? num(totals.recipients) : "–"} />
++            <Stat label="People sending" value={totals ? num(totals.people) : "–"} />
++            <Stat label="Sending addresses" value={totals ? num(totals.mailboxes) : "–"} />
++          </div>
++        </Card>
++
++        <Panel title="Who sent how many" description="Select a row to see only those emails." flush>
++          {summary.isError ? (
++            <ErrorState error={summary.error} onRetry={() => summary.refetch()} />
++          ) : (
++            <DataTable
++              columns={SENDER_COLUMNS}
++              rows={summary.data?.senders}
++              rowKey={(s) => `${s.userId} ${s.fromEmail}`}
++              loading={summary.isPending}
++              caption="Emails by person and sending address"
++              onRowClick={(s) => {
++                on(setPerson)(s.userId ?? NOBODY);
++                setMailbox(s.fromEmail);
++              }}
++              empty={<EmptyState icon={MailSearch} title={narrowed ? "No matches" : "No emails in this period"} />}
++            />
++          )}
++        </Panel>
++
++        <Panel
++          title="Every email"
++          actions={emails.data?.pagination && <span className="tabular text-[13px] text-ink-subtle">{plural(emails.data.pagination.total, "email")}</span>}
++          flush
++        >
++          {emails.isError ? (
++            <ErrorState error={emails.error} onRetry={() => emails.refetch()} />
++          ) : (
++            <>
++              <DataTable
++                columns={EMAIL_COLUMNS}
++                rows={emails.data?.data}
++                rowKey={(e) => e.id}
++                loading={emails.isPending}
++                caption="Every email, newest first"
++                empty={<EmptyState icon={MailSearch} title={narrowed ? "No matches" : "No emails in this period"} />}
++              />
++              <Pagination pagination={emails.data?.pagination} onPage={setPage} />
++            </>
++          )}
++        </Panel>
++      </div>
++    </>
++  );
++}
 diff --git a/src/client/pages/auth/LoginPage.tsx b/src/client/pages/auth/LoginPage.tsx
 index a4a48876496c4f554e696c97fb61cb42167457ac..6cee0c36e2bd4e2f77775dd916fa7e198280108c 100644
 --- a/src/client/pages/auth/LoginPage.tsx
@@ -770,6 +1250,26 @@ index 0000000000000000000000000000000000000000..11f02fe2a0061d6e6e1f271b21da9542
 +++ b/src/client/vite-env.d.ts
 @@ -0,0 +1 @@
 +/// <reference types="vite/client" />
+diff --git a/src/server/app.ts b/src/server/app.ts
+index 8d190944b1ffc4a274e07540f1b55c3972bff09a..61a1a1ddb8fc898ea89639e10497694f41bde6ab 100644
+--- a/src/server/app.ts
++++ b/src/server/app.ts
+@@ -17,6 +17,7 @@ import analyticsRouter from "./routes/analytics.js";
+ import { notificationsRouter } from "./routes/notifications.js";
+ import { conversationsRouter } from "./routes/conversations.js";
+ import { activityRouter, mailboxRouter, overviewRouter } from "./routes/overview.js";
++import { mailAuditRouter } from "./routes/mail-audit.js";
+ import { publicRouter } from "./routes/public.js";
+ import { internalRouter } from "./routes/internal.js";
+ 
+@@ -58,6 +59,7 @@ export function createApp() {
+   api.use("/analytics", analyticsRouter);
+   api.use("/mailbox", mailboxRouter);
+   api.use("/activity", activityRouter);
++  api.use("/mail-audit", mailAuditRouter);
+   api.use("/notifications", notificationsRouter);
+   api.use("/conversations", conversationsRouter);
+   api.use("/users", usersRouter);
 diff --git a/src/server/config.ts b/src/server/config.ts
 index ba39688b9e17b53bd14b23dec6accebafd5de779..b412375e460f3af12a69684c7f26e009f0abd790 100644
 --- a/src/server/config.ts
@@ -856,7 +1356,7 @@ index 612b6c5017350410c36e0a6eca290b0c40cf667d..c40ab2303791edffbe10e3a6915f981a
      server.close();
      await prisma.$disconnect();
 diff --git a/src/server/lib/activity.ts b/src/server/lib/activity.ts
-index 289e8c7e04edbf2cb49a77e3e7825229563da32c..55ee1bd54b8fac4509153cc239c9117b49e70ab9 100644
+index 289e8c7e04edbf2cb49a77e3e7825229563da32c..bfd5defcd98f830e4d98dce19c2b0a64b2ae0222 100644
 --- a/src/server/lib/activity.ts
 +++ b/src/server/lib/activity.ts
 @@ -7,9 +7,13 @@ const plural = (n: unknown, word: string) => `${s(n)} ${word}${Number(n) === 1 ?
@@ -874,6 +1374,14 @@ index 289e8c7e04edbf2cb49a77e3e7825229563da32c..55ee1bd54b8fac4509153cc239c9117b
    "team.reset_link": (m) => `created a password reset link for ${s(m.email)}`,
    "contacts.import": (m) => `imported ${s(m.file)}${m.list ? ` into ${s(m.list)}` : ""}: ${s(m.created)} new, ${s(m.updated)} updated, ${s(m.skipped)} skipped`,
    "contacts.delete": (m) => `deleted ${plural(m.count, "contact")}`,
+@@ -45,6 +49,7 @@ const SUMMARIES: Record<string, (m: Meta) => string> = {
+   "campaign.sequence.stop_all": () => "stopped all pending follow-ups",
+   "send.mark_sent": (m) => `marked the message to ${s(m.email)} as delivered`,
+   "send.retry_unknown": (m) => `re-queued the message to ${s(m.email)}`,
++  "mail_audit.export": (m) => `downloaded the mail audit (${plural(m.lines, "email")})`,
+   "suppression.add": (m) => `suppressed ${s(m.email)}`,
+   "suppression.remove": (m) => `removed ${s(m.email)} from the suppression list`,
+   "enrichment.add": (m) => `added a researched ${s(m.field)} from ${s(m.source)}`,
 diff --git a/src/server/lib/audit.ts b/src/server/lib/audit.ts
 index b57fa9ee6a62471cc51b74651c77b63a356263da..8f62ec64d4ed0ba404cada770e7005f93a9e9eb4 100644
 --- a/src/server/lib/audit.ts
@@ -1082,6 +1590,18 @@ index 51a5ec69a216fafd7cb4850fa4285140d7d3c113..480b5a02082a53a428d1533b78c33d09
    asyncHandler(async (req, res) => {
      const id = IdSchema.parse(req.params.id);
      const { sendEmail } = z.object({ sendEmail: z.boolean().default(false) }).parse(req.body ?? {});
+diff --git a/src/server/routes/conversations.ts b/src/server/routes/conversations.ts
+index 5d71e70c82be47d871a8c5a0d7d350560e9f6bb1..5ab0f7e7472f03cb739f10eadc690fdfea48ccd5 100644
+--- a/src/server/routes/conversations.ts
++++ b/src/server/routes/conversations.ts
+@@ -264,6 +264,7 @@ conversationsRouter.post(
+         campaignId: conv.campaignId,
+         recipientEmail: conv.recipientEmail,
+         subject: body.subject,
++        recorded: true, // on the Mail audit page
+       },
+     });
+ 
 diff --git a/src/server/routes/internal.ts b/src/server/routes/internal.ts
 index 0169ea49f467bdb5629413c5adfdf110eed428e6..5b711f3947d6bf1271d4a225cda76aeec757825c 100644
 --- a/src/server/routes/internal.ts
@@ -1104,6 +1624,149 @@ index 0169ea49f467bdb5629413c5adfdf110eed428e6..5b711f3947d6bf1271d4a225cda76aee
        return res.json({
          success: true,
          data: {
+diff --git a/src/server/routes/mail-audit.ts b/src/server/routes/mail-audit.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbb424073d12df2f94f44ec4348a8c9997bad3e7
+--- /dev/null
++++ b/src/server/routes/mail-audit.ts
+@@ -0,0 +1,137 @@
++// Mail audit (founders only): every email Mail Merge sent, by person, sending address and recipient.
++// Read-only. The lines come from sent-email-log.ts and the sent_emails migration.
++import { Router } from "express";
++import { Prisma } from "@prisma/client";
++import { z } from "zod";
++import prisma from "../db.js";
++import { PaginationQuerySchema } from "../../shared/types.js";
++import {
++  MAIL_KIND_LABELS,
++  MAIL_OUTCOME_LABELS,
++  NOBODY,
++  type MailAuditSummaryDto,
++  type MailKind,
++  type MailSenderDto,
++  type SentEmailDto,
++} from "../../shared/mail-audit.js";
++import { audit } from "../lib/audit.js";
++import { ok, okPage, skipTake } from "../lib/http.js";
++import { asyncHandler } from "../middleware/error-handler.js";
++import { requirePermission } from "../middleware/session.js";
++
++export const mailAuditRouter = Router();
++mailAuditRouter.use(requirePermission("mail_audit.view"));
++
++const FiltersSchema = z.object({
++  from: z.string().datetime().optional(),
++  to: z.string().datetime().optional(),
++  person: z.string().max(100).optional(),
++  mailbox: z.string().max(320).optional(),
++  kind: z.enum(Object.keys(MAIL_KIND_LABELS) as [MailKind, ...MailKind[]]).optional(),
++  search: z.string().trim().max(200).optional(),
++});
++
++function matching(query: unknown) {
++  const f = FiltersSchema.parse(query);
++  const parts = [Prisma.sql`true`];
++  if (f.from) parts.push(Prisma.sql`"sentAt" >= ${new Date(f.from)}`);
++  if (f.to) parts.push(Prisma.sql`"sentAt" < ${new Date(f.to)}`);
++  if (f.person) parts.push(f.person === NOBODY ? Prisma.sql`"userId" IS NULL` : Prisma.sql`"userId" = ${f.person}`);
++  if (f.mailbox) parts.push(Prisma.sql`"fromEmail" = ${f.mailbox.toLowerCase()}`);
++  if (f.kind) parts.push(Prisma.sql`"kind" = ${f.kind}`);
++  if (f.search) {
++    const text = `%${f.search.replace(/[\\%_]/g, "\\$&")}%`;
++    parts.push(Prisma.sql`("toEmail" ILIKE ${text} OR "subject" ILIKE ${text} OR "campaignName" ILIKE ${text})`);
++  }
++  return Prisma.sql`FROM sent_emails WHERE ${Prisma.join(parts, " AND ")}`;
++}
++
++type Row = Omit<SentEmailDto, "sentAt"> & { sentAt: Date };
++const page = (rows: Prisma.Sql, skip: number, take: number) =>
++  prisma.$queryRaw<Row[]>`SELECT * ${rows} ORDER BY "sentAt" DESC, "id" LIMIT ${take} OFFSET ${skip}`;
++
++mailAuditRouter.get(
++  "/",
++  asyncHandler(async (req, res) => {
++    const { page: number, pageSize } = PaginationQuerySchema.parse(req.query);
++    const { skip, take } = skipTake(number, pageSize);
++    const rows = matching(req.query);
++    const [emails, [count]] = await Promise.all([page(rows, skip, take), prisma.$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n ${rows}`]);
++    const data: SentEmailDto[] = emails.map((e) => ({
++      id: e.id,
++      kind: e.kind,
++      outcome: e.outcome,
++      sentAt: e.sentAt.toISOString(),
++      userId: e.userId,
++      employeeCode: e.employeeCode,
++      userName: e.userName,
++      approvedByName: e.approvedByName,
++      fromEmail: e.fromEmail,
++      fromName: e.fromName,
++      toEmail: e.toEmail,
++      subject: e.subject,
++      campaignId: e.campaignId,
++      campaignName: e.campaignName,
++    }));
++    okPage(res, data, number, pageSize, count!.n);
++  })
++);
++
++mailAuditRouter.get(
++  "/summary",
++  asyncHandler(async (req, res) => {
++    const rows = matching(req.query);
++    const left = Prisma.sql`FILTER (WHERE "outcome" <> 'NOT_SENT')`;
++    const counts = Prisma.sql`COUNT(*) ${left}::int AS "emails", COUNT(DISTINCT "toEmail") ${left}::int AS "recipients", COUNT(*) FILTER (WHERE "outcome" = 'NOT_SENT')::int AS "notSent"`;
++    const [senders, [totals], people, mailboxes] = await Promise.all([
++      prisma.$queryRaw<(Omit<MailSenderDto, "lastAt"> & { lastAt: Date })[]>`
++        SELECT "userId", "fromEmail", ${counts}, MAX("sentAt") AS "lastAt",
++          (ARRAY_AGG("employeeCode" ORDER BY "sentAt" DESC))[1] AS "employeeCode", (ARRAY_AGG("userName" ORDER BY "sentAt" DESC))[1] AS "userName"
++        ${rows} GROUP BY "userId", "fromEmail" ORDER BY "emails" DESC, "lastAt" DESC`,
++      prisma.$queryRaw<MailAuditSummaryDto["totals"][]>`
++        SELECT ${counts}, COUNT(DISTINCT "userId") ${left}::int AS "people", COUNT(DISTINCT "fromEmail") ${left}::int AS "mailboxes" ${rows}`,
++      prisma.$queryRaw<{ id: string | null; name: string | null }[]>`
++        SELECT "userId" AS "id", (ARRAY_AGG(CONCAT_WS(' · ', "userName", "employeeCode") ORDER BY "sentAt" DESC))[1] AS "name" FROM sent_emails GROUP BY "userId" ORDER BY "name"`,
++      prisma.$queryRaw<{ fromEmail: string }[]>`SELECT DISTINCT "fromEmail" FROM sent_emails ORDER BY "fromEmail"`,
++    ]);
++    const data: MailAuditSummaryDto = {
++      totals: totals!,
++      senders: senders.map((s) => ({ ...s, lastAt: s.lastAt.toISOString() })),
++      people: people.map((p) => (p.id ? { id: p.id, name: p.name || "Unknown" } : { id: NOBODY, name: "Nobody recorded" })),
++      mailboxes: mailboxes.map((m) => m.fromEmail),
++    };
++    ok(res, data);
++  })
++);
++
++/** A spreadsheet runs cells that start like a formula, and subjects can contain anything */
++const cell = (value: string | null) => {
++  const text = (value ?? "").replace(/^(?=[=+\-@\t\r])/, "'");
++  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
++};
++
++mailAuditRouter.get(
++  "/export.csv",
++  asyncHandler(async (req, res) => {
++    const timeZone = z.string().max(60).refine((tz) => Intl.supportedValuesOf("timeZone").includes(tz)).catch("Asia/Kolkata").parse(req.query.timeZone);
++    const time = new Intl.DateTimeFormat("sv-SE", { timeZone, dateStyle: "short", timeStyle: "medium" }); // 2027-01-31 14:05:09
++    // Nothing that is sent during the download shifts the pages
++    const rows = Prisma.sql`${matching(req.query)} AND "recordedAt" <= ${new Date()}`;
++    const [count] = await prisma.$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n ${rows}`;
++    await audit(req, { action: "mail_audit.export", metadata: { lines: count!.n } });
++
++    res.setHeader("Content-Type", "text/csv; charset=utf-8");
++    res.setHeader("Content-Disposition", `attachment; filename="mail-audit-${time.format(new Date()).slice(0, 10)}.csv"`);
++    res.write(`\uFEFFTime (${timeZone}),Sent by,Workspace ID,Approved by,Sent from,Sender name,Sent to,Subject,Type,Campaign,Result\r\n`);
++    for (let skip = 0; skip < count!.n; skip += 5_000) {
++      const emails = await page(rows, skip, 5_000);
++      const lines = emails.map((e) =>
++        [time.format(e.sentAt), e.userName, e.employeeCode, e.approvedByName, e.fromEmail, e.fromName, e.toEmail, e.subject, MAIL_KIND_LABELS[e.kind], e.campaignName, MAIL_OUTCOME_LABELS[e.outcome]]
++          .map(cell)
++          .join(",")
++      );
++      res.write(`${lines.join("\r\n")}\r\n`);
++    }
++    res.end();
++  })
++);
 diff --git a/src/server/routes/overview.ts b/src/server/routes/overview.ts
 index 2f3cace508feb0faf64df5c2815839459261147e..3e016374b707a6348f24424458d4bf08fb96d6a7 100644
 --- a/src/server/routes/overview.ts
@@ -1278,6 +1941,38 @@ index def4077333276db51726a06a0907701f5e7e11aa..06dfc027da0bef930f46b2bcfd501a64
      return {
        ran: true,
        stoppedBecause: result.stoppedBecause,
+diff --git a/src/server/services/campaign-service.ts b/src/server/services/campaign-service.ts
+index a1dce1835aebf207c562e5833942435588f260a7..99fec0d6889eb1e79dc6e3404b43af4ad501b60a 100644
+--- a/src/server/services/campaign-service.ts
++++ b/src/server/services/campaign-service.ts
+@@ -2014,6 +2014,7 @@ export async function sendTest(
+         replyTo: authority && authority.ok ? authority.snapshot.replyToSnapshot : campaign.replyTo,
+         attachments: testAttachments.length > 0 ? testAttachments : undefined,
+         headers: { "X-FR-Test": "true", ...unsubscribeHeaders(unsubscribeUrl("test-preview")) },
++        record: { kind: "TEST", user: req.user, campaign },
+       });
+       results.push({ to: address, ok: true });
+     } catch (err) {
+@@ -2030,6 +2031,7 @@ export async function sendTest(
+       renderedFor: membership?.contact.email ?? "sample data",
+       template: selectedTemplate.name,
+       failed: results.filter((r) => !r.ok).length,
++      recorded: true, // on the Mail audit page
+     },
+   });
+ 
+diff --git a/src/server/services/conversation-service.ts b/src/server/services/conversation-service.ts
+index d86632f01625c383b1715accac92b58387b65375..1be7f1e42056bdac73d598fc598f5ff96ef394b8 100644
+--- a/src/server/services/conversation-service.ts
++++ b/src/server/services/conversation-service.ts
+@@ -490,6 +490,7 @@ export async function sendInAppReply(params: {
+     text: params.bodyText,
+     html: params.bodyHtml || `<p style="white-space: pre-wrap;">${params.bodyText}</p>`,
+     messageId: outboundMessageId,
++    record: { kind: "REPLY", user: params.user, campaign: { id: conv.campaignId, name: conv.campaign.name } },
+     headers: {
+       ...(inReplyTo ? { "In-Reply-To": inReplyTo } : {}),
+       ...(references ? { References: references } : {}),
 diff --git a/src/server/services/hub-service.ts b/src/server/services/hub-service.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..2e5f487e1a2feccbb899e5d9a2238bd998ef9cb5
@@ -1689,11 +2384,381 @@ index 0000000000000000000000000000000000000000..4151f031d3a4d520d81d6176586683f5
 +    expect(all).toEqual(expect.arrayContaining(["auth.login", "auth.logout"]));
 +  });
 +});
+diff --git a/src/server/services/mail-audit.int.test.ts b/src/server/services/mail-audit.int.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..070047fb67a6e6631e40ac88c7f25d68309d147d
+--- /dev/null
++++ b/src/server/services/mail-audit.int.test.ts
+@@ -0,0 +1,296 @@
++// The Mail audit: every email on record once, with the right person and address, and no way to change it.
++import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
++import { readFileSync } from "fs";
++import type { Request } from "express";
++import type { Server } from "http";
++import type { AddressInfo } from "net";
++import prisma from "../db.js";
++import { createApp } from "../app.js";
++import { setTransport, type OutgoingMessage } from "./mailer.js";
++import { approveCampaign, requestApproval, resolveUnknown, retryFailed, reviewCampaign, sendTest, startCampaign } from "./campaign-service.js";
++import { sendOne } from "./send-worker.js";
++import { createSession } from "./auth-service.js";
++import { encryptMailboxPassword } from "./personal-mailbox.js";
++
++type Role = "FOUNDER" | "FOUNDER_OFFICE" | "EMPLOYEE";
++let server: Server;
++let base: string;
++let sent: OutgoingMessage[];
++let failWith: ((m: OutgoingMessage) => unknown) | null;
++
++const timeout = () => Object.assign(new Error("Timeout"), { code: "ETIMEDOUT", command: "DATA" });
++const refused = () => Object.assign(new Error("no"), { responseCode: 550, command: "RCPT TO", response: "550 5.7.1 not accepted" });
++
++beforeAll(() => {
++  server = createApp().listen(0);
++  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++});
++
++beforeEach(async () => {
++  await prisma.$transaction([
++    prisma.$executeRaw`ALTER TABLE sent_emails DISABLE TRIGGER USER`,
++    prisma.$executeRaw`TRUNCATE sent_emails`,
++    prisma.$executeRaw`ALTER TABLE sent_emails ENABLE TRIGGER USER`,
++    prisma.$executeRaw`TRUNCATE conversation_messages, conversations, send_events, sends, campaigns, contact_lists, contacts, templates, suppression_entries, audit_logs, sessions, mailbox_access, mailbox_accounts, users CASCADE`,
++  ]);
++  sent = [];
++  failWith = null;
++  setTransport({
++    async send(message) {
++      const err = failWith?.(message);
++      if (err) throw err;
++      sent.push(message);
++      return { response: "250 OK" };
++    },
++    async verify() {},
++    close() {},
++  });
++});
++
++afterAll(async () => {
++  setTransport(null);
++  server.close();
++  await prisma.$disconnect();
++});
++
++async function person(name: string, role: Role, employeeCode: string) {
++  const user = await prisma.user.create({ data: { email: `${employeeCode}@focusrealm.test`.toLowerCase(), name, role, status: "ACTIVE", employeeCode } });
++  const req = { user: { ...user }, ip: "127.0.0.1", get: () => "vitest" } as unknown as Request;
++  const { token } = await createSession(user.id, {});
++  const call = (path: string, body?: unknown) =>
++    fetch(`${base}/api${path}`, {
++      method: body ? "POST" : "GET",
++      headers: { cookie: `fr_session=${token}`, ...(body ? { "content-type": "application/json" } : {}) },
++      body: body ? JSON.stringify(body) : undefined,
++    });
++  return { user, req, call };
++}
++
++async function seed() {
++  const founder = await person("Fay Founder", "FOUNDER", "FR-0001");
++  const employee = await person("Eli Employee", "EMPLOYEE", "FR-0032");
++  const list = await prisma.contactList.create({ data: { name: "Hotels" } });
++  for (const [email, firstName] of [["ana@hotel-a.com", "Ana"], ["ben@hotel-b.com", "Ben"]] as const) {
++    const contact = await prisma.contact.create({ data: { email, firstName, emailVerificationStatus: "VALID", emailVerifiedAt: new Date() } });
++    await prisma.listMembership.create({ data: { contactId: contact.id, contactListId: list.id } });
++  }
++  const template = await prisma.template.create({ data: { name: "Intro", subject: "Hi {{firstName}}", bodyHtml: "<p>Hello {{firstName}}</p>" } });
++  const mailbox = await prisma.mailboxAccount.create({
++    data: { email: "Hello@FocusRealm.test", fromName: "Focus Realm", encryptedPassword: encryptMailboxPassword("x"), isActive: true, lastVerifiedAt: new Date() },
++  });
++  for (const { user } of [founder, employee]) {
++    await prisma.mailboxAccess.create({ data: { mailboxId: mailbox.id, userId: user.id, senderName: user.name, status: "APPROVED", approvedById: founder.user.id, approvedAt: new Date() } });
++  }
++  const campaign = await prisma.campaign.create({
++    data: { name: "Launch", templateId: template.id, contactListId: list.id, fromName: "Focus Realm", fromEmail: mailbox.email, mailboxId: mailbox.id, sendRatePerMinute: 120, createdById: employee.user.id },
++  });
++  return { founder, employee, campaign };
++}
++type Seed = Awaited<ReturnType<typeof seed>>;
++
++async function start(f: Seed) {
++  await requestApproval(f.employee.req, f.campaign.id);
++  const review = await reviewCampaign(f.campaign.id);
++  await approveCampaign(f.founder.req, f.campaign.id, { contentHash: review.contentHash, ready: review.ready });
++  await startCampaign(f.founder.req, f.campaign.id);
++}
++async function drain(id: string) {
++  for (let i = 0; i < 20 && (await sendOne(await prisma.campaign.findUniqueOrThrow({ where: { id } }))); i++);
++}
++const conversation = (campaignId: string) => prisma.conversation.create({ data: { campaignId, recipientEmail: "ana@hotel-a.com", subject: "Hi Ana" } });
++const lines = () => prisma.sentEmail.findMany({ orderBy: [{ toEmail: "asc" }, { recordedAt: "asc" }] });
++const dataOf = async (res: Response) => ((await res.json()) as { data: any }).data;
++
++describe("what gets recorded", () => {
++  it("one line per campaign email: who, approved by whom, from which address, to whom", async () => {
++    const f = await seed();
++    await start(f);
++    await Promise.all(Array.from({ length: 6 }, () => drain(f.campaign.id)));
++    expect(sent).toHaveLength(2);
++    const log = await lines();
++    expect(log).toHaveLength(2);
++    expect(log[0]).toMatchObject({
++      kind: "CAMPAIGN", outcome: "SENT", fromEmail: "hello@focusrealm.test", toEmail: "ana@hotel-a.com", subject: "Hi Ana", campaignName: "Launch",
++    });
++    const send = await prisma.send.findFirstOrThrow({ where: { email: "ana@hotel-a.com" } });
++    const sender = send.sentByUserId === f.founder.user.id ? f.founder.user : f.employee.user;
++    expect(log[0]).toMatchObject({ userId: sender.id, userName: sender.name, employeeCode: sender.employeeCode, sentAt: send.sentAt });
++    expect(log[0]!.approvedByName).toBe(sender.id === f.founder.user.id ? null : "Fay Founder");
++  });
++
++  it("each attempt has its own line, and an unconfirmed one can only be settled", async () => {
++    const f = await seed();
++    await start(f);
++    failWith = (m) => (m.to === "ana@hotel-a.com" ? timeout() : null);
++    await drain(f.campaign.id);
++    const ana = await prisma.send.findFirstOrThrow({ where: { email: "ana@hotel-a.com" } });
++    expect((await lines()).map((l) => l.outcome)).toEqual(["UNCONFIRMED", "SENT"]);
++
++    failWith = null;
++    await resolveUnknown(f.founder.req, f.campaign.id, ana.id, "retry");
++    await drain(f.campaign.id);
++    expect((await lines()).map((l) => [l.toEmail, l.outcome])).toEqual([["ana@hotel-a.com", "UNCONFIRMED"], ["ana@hotel-a.com", "SENT"], ["ben@hotel-b.com", "SENT"]]);
++  });
++
++  it("marking an unconfirmed email as delivered settles its line", async () => {
++    const f = await seed();
++    await start(f);
++    failWith = timeout;
++    await drain(f.campaign.id);
++    const ana = await prisma.send.findFirstOrThrow({ where: { email: "ana@hotel-a.com" } });
++    await resolveUnknown(f.founder.req, f.campaign.id, ana.id, "sent");
++    expect((await lines()).map((l) => l.outcome)).toEqual(["SENT", "UNCONFIRMED"]);
++  });
++
++  it("refused emails are on record as not sent, and a retry adds a line", async () => {
++    const f = await seed();
++    await start(f);
++    failWith = (m) => (m.to === "ben@hotel-b.com" ? refused() : null);
++    await drain(f.campaign.id);
++    expect((await lines()).map((l) => l.outcome)).toEqual(["SENT", "NOT_SENT"]);
++    failWith = null;
++    await prisma.suppressionEntry.deleteMany();
++    await retryFailed(f.founder.req, f.campaign.id);
++    await drain(f.campaign.id);
++    expect((await lines()).map((l) => l.outcome)).toEqual(["SENT", "NOT_SENT", "SENT"]);
++  });
++
++  it("tests and replies: once each, under the person signed in", async () => {
++    const f = await seed();
++    await sendTest(f.employee.req, f.campaign.id, ["qa@focusrealm.test"]);
++    const c = await conversation(f.campaign.id);
++    const res = await f.founder.call(`/conversations/${c.id}/reply`, { bodyText: "Thanks Ana" });
++    expect(res.status).toBe(200);
++    expect(sent).toHaveLength(2);
++    expect(sent.some((m) => "record" in m)).toBe(false);
++    const log = await lines();
++    expect(log).toHaveLength(2);
++    expect(log[0]).toMatchObject({ kind: "REPLY", outcome: "SENT", userName: "Fay Founder", employeeCode: "FR-0001", fromEmail: "hello@focusrealm.test", toEmail: "ana@hotel-a.com", campaignName: "Launch" });
++    expect(log[1]).toMatchObject({ kind: "TEST", outcome: "SENT", userName: "Eli Employee", employeeCode: "FR-0032", fromEmail: "hello@focusrealm.test", toEmail: "qa@focusrealm.test" });
++  });
++
++  it("a reply that can't be put on record isn't sent", async () => {
++    const f = await seed();
++    const c = await conversation(f.campaign.id);
++    await prisma.$executeRaw`ALTER TABLE sent_emails RENAME TO sent_emails_away`;
++    try {
++      expect((await f.founder.call(`/conversations/${c.id}/reply`, { bodyText: "Hello" })).status).toBe(503);
++    } finally {
++      await prisma.$executeRaw`ALTER TABLE sent_emails_away RENAME TO sent_emails`;
++    }
++    expect(sent).toHaveLength(0);
++  });
++
++  it("covers replies and tests sent by a copy of the app without this page", async () => {
++    const f = await seed();
++    const c = await conversation(f.campaign.id);
++    await prisma.conversationMessage.create({
++      data: { conversationId: c.id, direction: "OUTBOUND", senderEmail: "old@focusrealm.test", senderName: "Eli", recipientEmail: "ana@hotel-a.com", subject: "Re: Hi Ana", bodyText: "x", sentAt: new Date(Date.now() - 1000) },
++    });
++    await prisma.auditLog.create({ data: { userId: f.employee.user.id, action: "conversation.reply.sent", entityType: "Conversation", entityId: c.id, metadata: {} } });
++    await prisma.auditLog.create({ data: { userId: f.employee.user.id, action: "campaign.test_send", entityType: "Campaign", entityId: f.campaign.id, metadata: { to: ["QA@focusrealm.test", "b@focusrealm.test"], failed: 1 } } });
++    expect((await lines()).map((l) => [l.kind, l.outcome, l.userName, l.fromEmail, l.toEmail])).toEqual([
++      ["REPLY", "SENT", "Eli Employee", "old@focusrealm.test", "ana@hotel-a.com"],
++      ["TEST", "UNCONFIRMED", "Eli Employee", "hello@focusrealm.test", "b@focusrealm.test"],
++      ["TEST", "UNCONFIRMED", "Eli Employee", "hello@focusrealm.test", "qa@focusrealm.test"],
++    ]);
++  });
++
++  it("fills in everything sent before this page existed", async () => {
++    const f = await seed();
++    await start(f);
++    await drain(f.campaign.id);
++    await prisma.auditLog.create({ data: { userId: f.employee.user.id, action: "campaign.test_send", entityType: "Campaign", entityId: f.campaign.id, metadata: { to: ["qa@focusrealm.test"], failed: 0 } } });
++    const before = await lines();
++    expect(before).toHaveLength(3);
++
++    const sql = readFileSync("prisma/migrations/20270101120000_sent_emails/migration.sql", "utf8");
++    const backfill = sql.slice(sql.indexOf("-- Everything sent so far")).split(";").map((s) => s.trim()).filter(Boolean);
++    await prisma.$transaction([
++      prisma.$executeRaw`ALTER TABLE sent_emails DISABLE TRIGGER USER`,
++      prisma.$executeRaw`TRUNCATE sent_emails`,
++      prisma.$executeRaw`ALTER TABLE sent_emails ENABLE TRIGGER USER`,
++      ...backfill.map((s) => prisma.$executeRawUnsafe(s)),
++    ]);
++    const strip = (rows: typeof before) => rows.map(({ recordedAt: _, ...r }) => r);
++    expect(strip(await lines())).toEqual(strip(before));
++  });
++});
++
++describe("the record is permanent", () => {
++  it("refuses edits and deletions, and outlives the campaign and the person", async () => {
++    const f = await seed();
++    await start(f);
++    await drain(f.campaign.id);
++    const before = await lines();
++    await expect(prisma.sentEmail.deleteMany()).rejects.toThrow(/permanent record/);
++    await expect(prisma.sentEmail.updateMany({ data: { userName: "Someone else" } })).rejects.toThrow(/permanent record/);
++    await expect(prisma.$executeRaw`TRUNCATE sent_emails`).rejects.toThrow(/permanent record/);
++
++    await prisma.campaign.delete({ where: { id: f.campaign.id } });
++    await prisma.$executeRaw`TRUNCATE mailbox_access, mailbox_accounts, users CASCADE`;
++    expect(await lines()).toEqual(before);
++  });
++
++  it("an unconfirmed line can't change anything but its result", async () => {
++    const f = await seed();
++    await start(f);
++    failWith = timeout;
++    await drain(f.campaign.id);
++    await expect(prisma.sentEmail.updateMany({ data: { outcome: "SENT", toEmail: "x@y.test" } })).rejects.toThrow(/permanent record/);
++  });
++});
++
++describe("the page", () => {
++  it("is for founders only", async () => {
++    const f = await seed();
++    const office = await person("Omar Office", "FOUNDER_OFFICE", "FR-0009");
++    for (const path of ["/mail-audit", "/mail-audit/summary", "/mail-audit/export.csv"]) {
++      expect((await fetch(`${base}/api${path}`)).status).toBe(401);
++      expect((await f.employee.call(path)).status).toBe(403);
++      expect((await office.call(path)).status).toBe(403);
++      expect((await f.founder.call(path)).status).toBe(200);
++    }
++  });
++
++  it("counts per person and address, and filters", async () => {
++    const f = await seed();
++    await start(f);
++    failWith = (m) => (m.to === "ben@hotel-b.com" ? refused() : null);
++    await drain(f.campaign.id);
++    failWith = null;
++    const other = await prisma.campaign.create({ data: { name: "50%_off", templateId: f.campaign.templateId, contactListId: f.campaign.contactListId, fromName: "Focus Realm", fromEmail: "hello@focusrealm.test", mailboxId: f.campaign.mailboxId, createdById: f.employee.user.id } });
++    await sendTest(f.employee.req, other.id, ["qa@focusrealm.test"]);
++    await sendTest(f.employee.req, other.id, ["qa@focusrealm.test"]);
++
++    const all = await dataOf(await f.founder.call("/mail-audit/summary"));
++    expect(all.totals).toMatchObject({ emails: 3, recipients: 2, mailboxes: 1, notSent: 1 });
++    expect(all.mailboxes).toEqual(["hello@focusrealm.test"]);
++
++    const mine = `person=${f.employee.user.id}&kind=TEST`;
++    const { senders } = await dataOf(await f.founder.call(`/mail-audit/summary?${mine}`));
++    expect(senders).toEqual([expect.objectContaining({ userName: "Eli Employee", employeeCode: "FR-0032", fromEmail: "hello@focusrealm.test", emails: 2, recipients: 1, notSent: 0 })]);
++
++    const count = async (query: string) => (await dataOf(await f.founder.call(`/mail-audit?${query}`))).length;
++    expect(await count(mine)).toBe(2);
++    expect(await count("search=ANA@")).toBe(1);
++    expect(await count(`search=${encodeURIComponent("50%_")}`)).toBe(2);
++    expect(await count("mailbox=someone@else.test")).toBe(0);
++    expect(await count(`from=${new Date(Date.now() + 60_000).toISOString()}`)).toBe(0);
++    expect(await count(`to=${new Date(Date.now() + 60_000).toISOString()}`)).toBe(4);
++    expect((await f.founder.call("/mail-audit?kind=OTHER")).status).toBe(400);
++  });
++
++  it("downloads a spreadsheet that can't run formulas, and logs the download", async () => {
++    const f = await seed();
++    await prisma.sentEmail.create({
++      data: { id: "reply:x", kind: "REPLY", outcome: "SENT", sentAt: new Date("2027-01-31T08:35:09Z"), userName: "Fay, Founder", fromEmail: "a@b.test", toEmail: "c@d.test", subject: '=HYPERLINK("http://x")' },
++    });
++    const res = await f.founder.call("/mail-audit/export.csv?timeZone=Asia/Kolkata");
++    expect(res.headers.get("content-disposition")).toMatch(/^attachment; filename="mail-audit-\d{4}-\d\d-\d\d\.csv"$/);
++    const [head, line] = (await res.text()).split("\r\n");
++    expect(head).toContain("Time (Asia/Kolkata),Sent by,Workspace ID");
++    expect(line).toBe(`2027-01-31 14:05:09,"Fay, Founder",,,a@b.test,,c@d.test,"'=HYPERLINK(""http://x"")",Reply,,Sent`);
++    expect(await prisma.auditLog.findFirstOrThrow({ where: { action: "mail_audit.export" } })).toMatchObject({ userId: f.founder.user.id, metadata: { lines: 1 } });
++  });
++});
+diff --git a/src/server/services/mailer.test.ts b/src/server/services/mailer.test.ts
+index ad5593a547b18e02a7b4fe36ad3807a92c5f2980..a05127536f7fb2d2a3d510377d93805dc16c0491 100644
+--- a/src/server/services/mailer.test.ts
++++ b/src/server/services/mailer.test.ts
+@@ -76,6 +76,7 @@ describe("SmtpTransport & non-blocking serialized appendToSent", () => {
+       html: "<p>Hi</p>",
+       text: "Hi",
+       fromName: "Mailbox A",
++      record: "campaign", // recorded by the database
+     });
+     const elapsed = Date.now() - start;
+ 
+@@ -211,6 +212,7 @@ describe("SmtpTransport & non-blocking serialized appendToSent", () => {
+         html: "<p>Hi</p>",
+         text: "Hi",
+         fromName: "Mailbox A",
++        record: "campaign",
+       });
+     }
+     const elapsedMs = Date.now() - start;
+diff --git a/src/server/services/mailer.ts b/src/server/services/mailer.ts
+index b9625f7831e2155d0e5be8bbb23113d6bee47e2c..240f5bcbca21f11d3de962125ca0f2859564f0fb 100644
+--- a/src/server/services/mailer.ts
++++ b/src/server/services/mailer.ts
+@@ -2,6 +2,7 @@
+ import nodemailer, { type Transporter } from "nodemailer";
+ import { waitUntil } from "@vercel/functions";
+ import { env, isServerless, smtpConfigured } from "../config.js";
++import { recordAndSend, type EmailRecord } from "./sent-email-log.js";
+ 
+ export interface OutgoingMessage {
+   to: string;
+@@ -15,6 +16,8 @@ export interface OutgoingMessage {
+   replyTo?: string | null;
+   headers?: Record<string, string>;
+   attachments?: { filename: string; contentType: string; content: Buffer }[];
++  /** For the Mail audit page. "campaign": the database records it with its row in "sends". */
++  record?: EmailRecord | "campaign";
+ }
+ 
+ export interface MailTransport {
+@@ -131,6 +134,18 @@ export function setTransport(transport: MailTransport | null) {
+ }
+ 
+ export function getTransport(mailbox?: SmtpMailboxCredentials): MailTransport {
++  const transport = openTransport(mailbox);
++  return {
++    send: ({ record, ...message }) =>
++      record === "campaign"
++        ? transport.send(message)
++        : recordAndSend({ ...message, record }, mailbox?.email || env.SMTP_USER || env.SMTP_FROM_EMAIL || "", () => transport.send(message)),
++    verify: () => transport.verify(),
++    close: () => transport.close(),
++  };
++}
++
++function openTransport(mailbox?: SmtpMailboxCredentials): MailTransport {
+   if (override) return override;
+   if (!mailbox && !smtpConfigured) throw new Error("The sending mailbox isn't configured on the server.");
+   const key = mailbox?.accountId ?? SYSTEM_TRANSPORT_KEY;
 diff --git a/src/server/services/send-worker.ts b/src/server/services/send-worker.ts
-index 6add5c598a6d8b22120f948fb529d53c1a0d05d6..cc63cad3fa326d60129f7f211ea960b63b19ce20 100644
+index 6add5c598a6d8b22120f948fb529d53c1a0d05d6..e1f142b1984edc67fb6504d8634bb22c053b0e24 100644
 --- a/src/server/services/send-worker.ts
 +++ b/src/server/services/send-worker.ts
-@@ -1318,6 +1318,7 @@ interface StepResult {
+@@ -1197,6 +1197,7 @@ export async function sendOneDetailed(campaign: {
+       replyTo: senderSnapshot.replyToSnapshot,
+       headers,
+       attachments,
++      record: "campaign",
+     });
+   } catch (err) {
+     const outcome = classifySmtpError(err);
+@@ -1318,6 +1319,7 @@ interface StepResult {
  
  export class SendWorker {
    private running = false;
@@ -1701,7 +2766,7 @@ index 6add5c598a6d8b22120f948fb529d53c1a0d05d6..cc63cad3fa326d60129f7f211ea960b6
    private loop: Promise<void> | null = null;
    private readonly campaignLastSentAt = new Map<string, number>();
    private readonly mailboxLastSentAt = new Map<string, number>();
-@@ -1338,11 +1339,13 @@ export class SendWorker {
+@@ -1338,11 +1340,13 @@ export class SendWorker {
    start() {
      if (this.running) return;
      this.running = true;
@@ -1715,7 +2780,7 @@ index 6add5c598a6d8b22120f948fb529d53c1a0d05d6..cc63cad3fa326d60129f7f211ea960b6
      this.wake();
      await this.loop;
    }
-@@ -1398,7 +1401,7 @@ export class SendWorker {
+@@ -1398,7 +1402,7 @@ export class SendWorker {
      const cycleSentByMailbox = new Map<string, number>();
      let lastMailboxes: MailboxCycleStats[] = [];
  
@@ -1724,7 +2789,7 @@ index 6add5c598a6d8b22120f948fb529d53c1a0d05d6..cc63cad3fa326d60129f7f211ea960b6
        const res = await this.step(cycleSentByMailbox);
        if (res.mailboxes.length > 0) {
          lastMailboxes = res.mailboxes;
-@@ -1429,7 +1432,7 @@ export class SendWorker {
+@@ -1429,7 +1433,7 @@ export class SendWorker {
          if (remainingMs <= 50 || waitMs >= remainingMs) {
            return { handled, totalSent, stoppedBecause: "budget", mailboxes: lastMailboxes };
          }
@@ -1733,10 +2798,85 @@ index 6add5c598a6d8b22120f948fb529d53c1a0d05d6..cc63cad3fa326d60129f7f211ea960b6
        }
      }
  
+diff --git a/src/server/services/sent-email-log.ts b/src/server/services/sent-email-log.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef299d19a1e0adee21f251e0488783fd9730d697
+--- /dev/null
++++ b/src/server/services/sent-email-log.ts
+@@ -0,0 +1,51 @@
++// Puts an email on the Mail audit page before it leaves: if that fails, it isn't sent. Campaign emails are
++// the exception. The database records those itself, in the step that marks them sent (sent_emails migration).
++import crypto from "crypto";
++import prisma from "../db.js";
++import type { MailKind, MailOutcome } from "../../shared/mail-audit.js";
++import { classifySmtpError } from "./smtp-outcome.js";
++
++export interface EmailRecord {
++  kind: Exclude<MailKind, "CAMPAIGN" | "FOLLOW_UP">;
++  user?: { id: string; name: string; employeeCode?: string | null };
++  campaign?: { id: string; name: string };
++}
++
++export async function recordAndSend<T>(
++  message: { to: string; subject: string; fromName: string; record?: EmailRecord },
++  fromEmail: string,
++  send: () => Promise<T>
++): Promise<T> {
++  const { kind, user, campaign } = message.record ?? { kind: "SYSTEM" as const };
++  const { id } = await prisma.sentEmail.create({
++    data: {
++      id: `${kind.toLowerCase()}:${crypto.randomUUID()}`,
++      kind,
++      outcome: "UNCONFIRMED",
++      sentAt: new Date(),
++      userId: user?.id,
++      employeeCode: user?.employeeCode,
++      userName: user?.name,
++      fromEmail: fromEmail.toLowerCase(),
++      fromName: message.fromName,
++      toEmail: message.to.toLowerCase(),
++      subject: message.subject,
++      campaignId: campaign?.id,
++      campaignName: campaign?.name,
++    },
++    select: { id: true },
++  });
++  // The email has left (or not) by now, so a failure here must not look like a failed email
++  const settle = (outcome: MailOutcome) =>
++    prisma.sentEmail
++      .update({ where: { id }, data: { outcome }, select: { id: true } })
++      .catch((err: Error) => console.error(`[mail audit] ${id} stays unconfirmed:`, err.message));
++  try {
++    const result = await send();
++    await settle("SENT");
++    return result;
++  } catch (err) {
++    if (classifySmtpError(err).kind !== "unknown") await settle("NOT_SENT");
++    throw err;
++  }
++}
 diff --git a/src/server/services/team-service.ts b/src/server/services/team-service.ts
-index a433b032c2bfa67ab5627e7e2f7be810a2ff80b7..a145d80f44ff331ea6f27c9f691e466f5e45615f 100644
+index a433b032c2bfa67ab5627e7e2f7be810a2ff80b7..3066d70296811ae1cbd24b24aacf931b3a297afc 100644
 --- a/src/server/services/team-service.ts
 +++ b/src/server/services/team-service.ts
+@@ -38,7 +38,7 @@ const resolveBaseUrl = (req?: Request): string => {
+ const link = (req: Request | undefined, path: string, token: string) =>
+   `${resolveBaseUrl(req)}${path}?token=${encodeURIComponent(token)}`;
+ 
+-async function emailLink(to: string, subject: string, intro: string, url: string, cta: string): Promise<boolean> {
++async function emailLink(user: Request["user"], to: string, subject: string, intro: string, url: string, cta: string): Promise<boolean> {
+   if (!smtpConfigured) return false;
+   const html = `<div style="font-family:Inter,Arial,sans-serif;font-size:15px;line-height:24px;color:#101828;max-width:520px">
+ ${emailBrandHeader()}
+@@ -47,7 +47,7 @@ ${emailBrandHeader()}
+ <p style="color:#64748B;font-size:13px">Or paste this link into your browser:<br>${escapeHtml(url)}</p>
+ </div>`;
+   try {
+-    await getTransport().send({ to, subject, html, text: `${intro}\n\n${cta}: ${url}`, fromName: env.SMTP_FROM_NAME });
++    await getTransport().send({ to, subject, html, text: `${intro}\n\n${cta}: ${url}`, fromName: env.SMTP_FROM_NAME, record: { kind: "SYSTEM", user } });
+     return true;
+   } catch (err) {
+     console.error("[team] email failed:", (err as Error).message);
 @@ -55,7 +55,7 @@ ${emailBrandHeader()}
    }
  }
@@ -1746,7 +2886,15 @@ index a433b032c2bfa67ab5627e7e2f7be810a2ff80b7..a145d80f44ff331ea6f27c9f691e466f
    return prisma.user.count({ where: { role: "FOUNDER", status: "ACTIVE", ...(excludingUserId ? { id: { not: excludingUserId } } : {}) } });
  }
  
-@@ -107,7 +107,7 @@ export async function inviteUser(req: Request, input: { email: string; name: str
+@@ -87,6 +87,7 @@ export async function inviteUser(req: Request, input: { email: string; name: str
+   const url = link(req, "/accept-invite", token);
+   const emailed = input.sendEmail
+     ? await emailLink(
++        req.user,
+         user.email,
+         `${req.user!.name} invited you to FocusRealm Mail Merge`,
+         `${req.user!.name} invited you to join FocusRealm Mail Merge as ${ROLE_LABELS[input.role].toLowerCase()}. Set your password to get started. This link works for 7 days.`,
+@@ -107,7 +108,7 @@ export async function inviteUser(req: Request, input: { email: string; name: str
  export async function updateUser(
    req: Request,
    id: string,
@@ -1755,7 +2903,7 @@ index a433b032c2bfa67ab5627e7e2f7be810a2ff80b7..a145d80f44ff331ea6f27c9f691e466f
  ) {
    const user = await prisma.user.findUnique({ where: { id } });
    if (!user) throw AppError.notFound("USER_NOT_FOUND", "That person isn't on the team.");
-@@ -121,9 +121,20 @@ export async function updateUser(
+@@ -121,9 +122,20 @@ export async function updateUser(
      throw AppError.badRequest("INVITE_PENDING", "This person hasn't accepted their invite yet.");
    }
  
@@ -1776,7 +2924,7 @@ index a433b032c2bfa67ab5627e7e2f7be810a2ff80b7..a145d80f44ff331ea6f27c9f691e466f
        ...(input.name !== undefined ? { name: input.name } : {}),
        ...(input.role !== undefined ? { role: input.role } : {}),
        ...(input.status !== undefined ? { status: input.status } : {}),
-@@ -147,6 +158,7 @@ export async function updateUser(
+@@ -147,6 +159,7 @@ export async function updateUser(
        email: user.email,
        ...(input.role && input.role !== user.role ? { role: input.role } : {}),
        ...(input.status ? { status: input.status } : {}),
@@ -1784,11 +2932,36 @@ index a433b032c2bfa67ab5627e7e2f7be810a2ff80b7..a145d80f44ff331ea6f27c9f691e466f
        ...(input.canSendWithoutApproval !== undefined ? { canSendWithoutApproval: input.canSendWithoutApproval } : {}),
        ...(offboardResult ? { offboardResult } : {}),
      },
+@@ -161,7 +174,7 @@ export async function createResetLink(req: Request, id: string, sendEmail: boole
+   const token = await createAuthToken(user.id, "PASSWORD_RESET", RESET_TTL_HOURS);
+   const url = link(req, "/reset-password", token);
+   const emailed = sendEmail
+-    ? await emailLink(user.email, "Reset your FocusRealm Mail Merge password", "A founder created a password reset link for your account. It works once, for 24 hours.", url, "Choose a new password")
++    ? await emailLink(req.user, user.email, "Reset your FocusRealm Mail Merge password", "A founder created a password reset link for your account. It works once, for 24 hours.", url, "Choose a new password")
+     : false;
+   await audit(req, { action: "team.reset_link", entityType: "User", entityId: id, metadata: { email: user.email, emailed } });
+   return { resetUrl: url, emailed };
 diff --git a/src/shared/auth.ts b/src/shared/auth.ts
-index 0cbd8aa5aa14221d504653cba6ac4ec2a39d0bdb..72cbd13046785e6a3d9bf0b575b577d822ba4872 100644
+index 0cbd8aa5aa14221d504653cba6ac4ec2a39d0bdb..4abdcf91959bcf2054835b0d25715b61627ab804 100644
 --- a/src/shared/auth.ts
 +++ b/src/shared/auth.ts
-@@ -172,6 +172,8 @@ export function canAct(
+@@ -67,6 +67,7 @@ export const PERMISSIONS = [
+   "users.manage", // invite, change role, disable team members (Founder only)
+   "users.grant_send", // grant/revoke employee direct send permissions (Founder & Founder Office)
+   "audit.view", // view organizational audit log (Founder & Founder Office)
++  "mail_audit.view", // see who emailed whom, across everyone (Founder only)
+ ] as const;
+ 
+ export type Permission = (typeof PERMISSIONS)[number];
+@@ -94,6 +95,7 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
+   "users.manage": "Invite, change roles and disable team members",
+   "users.grant_send": "Grant or revoke employee direct send permissions",
+   "audit.view": "View the audit log",
++  "mail_audit.view": "See every email sent by everyone",
+ };
+ 
+ export const ROLE_PERMISSIONS: Record<UserRole, ReadonlySet<Permission>> = {
+@@ -172,6 +174,8 @@ export function canAct(
  export const SessionUserSchema = z.object({
    id: z.string(),
    email: EmailSchema,
@@ -1797,7 +2970,7 @@ index 0cbd8aa5aa14221d504653cba6ac4ec2a39d0bdb..72cbd13046785e6a3d9bf0b575b577d8
    name: z.string(),
    role: UserRoleSchema,
    status: UserStatusSchema,
-@@ -221,11 +223,19 @@ export interface TeamMemberDto extends SessionUser {
+@@ -221,11 +225,19 @@ export interface TeamMemberDto extends SessionUser {
    invitedBy: string | null;
  }
  
@@ -1817,7 +2990,7 @@ index 0cbd8aa5aa14221d504653cba6ac4ec2a39d0bdb..72cbd13046785e6a3d9bf0b575b577d8
  });
  export type UpdateUserInput = z.infer<typeof UpdateUserSchema>;
  
-@@ -248,3 +258,7 @@ export type AddCollaboratorInput = z.infer<typeof AddCollaboratorSchema>;
+@@ -248,3 +260,7 @@ export type AddCollaboratorInput = z.infer<typeof AddCollaboratorSchema>;
  export const PASSWORD_MIN_LENGTH = 12;
  export const SESSION_TTL_DAYS = 14;
  export const SESSION_COOKIE_NAME = "fr_session";
@@ -1875,6 +3048,68 @@ index 0000000000000000000000000000000000000000..ef9a5b7eef00ce0f6e072772d11e123e
 +/** "FR-0042 · name@company.com", leaving out what isn't there */
 +export function describeLogin(user: { employeeCode?: string | null; email: string }): string {
 +  return [user.employeeCode, user.email.endsWith(PLACEHOLDER_DOMAIN) ? null : user.email].filter(Boolean).join(" · ");
++}
+diff --git a/src/shared/mail-audit.ts b/src/shared/mail-audit.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..19199d5bf8cdd3c7473d0a6e972f4fb6dd0e1729
+--- /dev/null
++++ b/src/shared/mail-audit.ts
+@@ -0,0 +1,56 @@
++// The Mail audit page: who emailed whom, and from which address
++export const MAIL_KIND_LABELS = {
++  CAMPAIGN: "Campaign",
++  FOLLOW_UP: "Follow-up",
++  REPLY: "Reply",
++  TEST: "Test",
++  SYSTEM: "System",
++} as const;
++export type MailKind = keyof typeof MAIL_KIND_LABELS;
++
++export const MAIL_OUTCOME_LABELS = {
++  SENT: "Sent",
++  UNCONFIRMED: "Not confirmed",
++  NOT_SENT: "Not sent",
++} as const;
++export type MailOutcome = keyof typeof MAIL_OUTCOME_LABELS;
++
++/** The `person` filter's value for emails nobody is recorded for */
++export const NOBODY = "none";
++
++export interface SentEmailDto {
++  id: string;
++  kind: MailKind;
++  outcome: MailOutcome;
++  sentAt: string;
++  userId: string | null;
++  employeeCode: string | null;
++  userName: string | null;
++  approvedByName: string | null;
++  fromEmail: string;
++  fromName: string | null;
++  toEmail: string;
++  subject: string;
++  campaignId: string | null;
++  campaignName: string | null;
++}
++
++/** One person sending from one address. Counts leave out emails that were not sent. */
++export interface MailSenderDto {
++  userId: string | null;
++  employeeCode: string | null;
++  userName: string | null;
++  fromEmail: string;
++  emails: number;
++  recipients: number;
++  notSent: number;
++  lastAt: string;
++}
++
++export interface MailAuditSummaryDto {
++  totals: { emails: number; recipients: number; people: number; mailboxes: number; notSent: number };
++  senders: MailSenderDto[];
++  /** Everyone and every address on record, for the filters */
++  people: { id: string; name: string }[];
++  mailboxes: string[];
 +}
 diff --git a/src/shared/types.ts b/src/shared/types.ts
 index 5a4faffc4d128d5de5bda6d175c4d1f2b8856998..5099918fbb381aaa8352e0c0c4b6090f8a6023ab 100644

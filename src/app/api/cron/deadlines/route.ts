@@ -25,19 +25,20 @@ function authorised(request: NextRequest) {
  */
 export async function GET(request: NextRequest) {
   if (!authorised(request)) return NextResponse.json({ ok: false, error: "Unauthorised." }, { status: 401 });
-  const repeating = await materializeTaskSeries().catch((e) => {
-    console.error("repeating tasks failed", e);
+  // Each step runs whatever happens to the others, and a failure is reported, so the scheduler tries again.
+  let ok = true;
+  const failed = (what: string) => (e: unknown) => {
+    console.error(`${what} failed`, e);
+    ok = false;
     return 0;
-  });
-  const created = await syncAllDeadlineAlerts();
-  const reports = await fileDueLastDayReports(config.timeZone()).catch((e) => {
-    console.error("last-day reports failed", e);
-    return 0;
-  });
+  };
+  const repeating = await materializeTaskSeries().catch(failed("repeating tasks"));
+  const created = await syncAllDeadlineAlerts().catch(failed("deadline reminders"));
+  const reports = await fileDueLastDayReports(config.timeZone()).catch(failed("last-day reports"));
   // Once Cloudflare R2 is set up, files still kept in the database move across a batch a day.
   const files = await moveFilesToCloud(100).catch((e) => {
     console.error("moving files to cloud storage failed", e);
     return { moved: 0, failed: 0 };
   });
-  return NextResponse.json({ ok: true, created, reports, repeating, files, at: new Date().toISOString() });
+  return NextResponse.json({ ok, created, reports, repeating, files, at: new Date().toISOString() }, { status: ok ? 200 : 500 });
 }
